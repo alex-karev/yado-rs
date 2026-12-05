@@ -1,27 +1,28 @@
-use std::fs;
+use tokio::fs;
 use yado_rs::{RootfsSource, build_rootfs};
 
 // Build Alpine with curl and verify the unpacked bundle contents.
-#[test]
+#[tokio::test]
 #[ignore = "requires buildah, umoci, rootless container setup, and network access"]
-fn builds_alpine_with_curl() -> anyhow::Result<()> {
+async fn builds_alpine_with_curl() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let context = temp.path().join("context");
-    fs::create_dir(&context)?;
+    fs::create_dir(&context).await?;
     let dockerfile = context.join("Dockerfile");
     fs::write(
         &dockerfile,
         "FROM docker.io/library/alpine:3.22\nRUN apk add --no-cache curl\nCMD [\"curl\", \"--version\"]\n",
-    )?;
+    ).await?;
     let output = temp.path().join("bundle");
 
-    build_rootfs(RootfsSource::Build(dockerfile), &output)?;
+    build_rootfs(RootfsSource::Build(dockerfile), &output).await?;
 
-    assert!(output.join("config.json").is_file());
-    assert!(output.join("rootfs/etc/alpine-release").is_file());
-    assert!(output.join("rootfs/usr/bin/curl").is_file());
+    assert!(fs::try_exists(output.join("config.json")).await?);
+    assert!(fs::try_exists(output.join("rootfs/etc/alpine-release")).await?);
+    assert!(fs::try_exists(output.join("rootfs/usr/bin/curl")).await?);
     assert!(
-        !fs::read_to_string(output.join(".image_id"))?
+        !fs::read_to_string(output.join(".image_id"))
+            .await?
             .trim()
             .is_empty()
     );
@@ -29,22 +30,24 @@ fn builds_alpine_with_curl() -> anyhow::Result<()> {
 }
 
 // Pull Alpine by image name and verify the unpacked bundle contents.
-#[test]
+#[tokio::test]
 #[ignore = "requires buildah, umoci, rootless container setup, and network access"]
-fn unpacks_alpine_image() -> anyhow::Result<()> {
+async fn unpacks_alpine_image() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("bundle");
 
     build_rootfs(
         RootfsSource::Image("docker.io/library/alpine:3.22".into()),
         &output,
-    )?;
+    )
+    .await?;
 
-    assert!(output.join("config.json").is_file());
-    assert!(output.join("rootfs/etc/alpine-release").is_file());
-    assert!(output.join("rootfs/bin/busybox").is_file());
+    assert!(fs::try_exists(output.join("config.json")).await?);
+    assert!(fs::try_exists(output.join("rootfs/etc/alpine-release")).await?);
+    assert!(fs::try_exists(output.join("rootfs/bin/busybox")).await?);
     assert!(
-        !fs::read_to_string(output.join(".image_id"))?
+        !fs::read_to_string(output.join(".image_id"))
+            .await?
             .trim()
             .is_empty()
     );

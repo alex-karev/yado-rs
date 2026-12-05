@@ -1,11 +1,11 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::{Context, Result, bail};
 use log::debug;
+use tokio::{fs, process::Command};
 
 /// Source image for an OCI runtime bundle.
 #[derive(Debug, Clone)]
@@ -24,38 +24,39 @@ pub enum RootfsSource {
 /// with a rootless OCI bundle containing `config.json` and `rootfs/`.
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
 /// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
-pub fn build_rootfs(source: RootfsSource, output: impl AsRef<Path>) -> Result<()> {
+/// Requires a Tokio runtime with process I/O enabled.
+pub async fn build_rootfs(source: RootfsSource, output: impl AsRef<Path>) -> Result<()> {
     let output = std::path::absolute(output.as_ref())?;
-    if skip_check(&output) {
+    if skip_check(&output).await {
         return Ok(());
     }
     let parent = output.parent().context("Output has no parent directory")?;
-    fs::create_dir_all(parent).context("Failed to create output parent directory")?;
-    let previous_id = check_id(&output)?;
+    fs::create_dir_all(parent)
+        .await
+        .context("Failed to create output parent directory")?;
+    let previous_id = check_id(&output).await?;
 
     match source {
         RootfsSource::Build(dockerfile) => {
-            from_dockerfile(&dockerfile, &output, previous_id.as_deref())
+            from_dockerfile(&dockerfile, &output, previous_id.as_deref()).await
         }
-        RootfsSource::Image(name) => from_image(&name, &output, previous_id.as_deref()),
+        RootfsSource::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
     }
 }
 
 // Skip build/pull only when enabled by the environment and the rootfs output is complete.
-fn skip_check(output: &Path) -> bool {
-    if !std::env::var("YADO_SKIP_ROOTFS_CHECK").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    }) {
+async fn skip_check(output: &Path) -> bool {
+    if !std::env::var("YADO_SKIP_ROOTFS_CHECK").is_ok_and(|value| value == "1") {
         return false;
     }
 
-    if output.is_dir()
-        && output.join(".image_id").is_file()
-        && output.join("config.json").is_file()
-        && output.join("rootfs").is_dir()
+    if fs::try_exists(output.join(".image_id"))
+        .await
+        .unwrap_or(false)
+        && fs::try_exists(output.join("config.json"))
+            .await
+            .unwrap_or(false)
+        && fs::try_exists(output.join("rootfs")).await.unwrap_or(false)
     {
         debug!(
             "Reusing rootfs at {}; skipping build/pull checks",
@@ -72,18 +73,24 @@ fn skip_check(output: &Path) -> bool {
 }
 
 // Build a Dockerfile and refresh the runtime bundle when its image ID changes.
-fn from_dockerfile(dockerfile: &Path, output: &Path, previous_id: Option<&str>) -> Result<()> {
-    let dockerfile = fs::canonicalize(dockerfile).context("Failed to resolve Dockerfile path")?;
-    if !dockerfile.is_file() {
+async fn from_dockerfile(
+    dockerfile: &Path,
+    output: &Path,
+    previous_id: Option<&str>,
+) -> Result<()> {
+    let dockerfile = fs::canonicalize(dockerfile)
+        .await
+        .context("Failed to resolve Dockerfile path")?;
+    if !fs::metadata(&dockerfile).await?.is_file() {
         bail!("Dockerfile is not a file: {}", dockerfile.display());
     }
 
-    let image_id = build(&dockerfile)?;
+    let image_id = build(&dockerfile).await?;
     if previous_id != Some(image_id.as_str()) {
         debug!(
             "Built image ID changed from {previous_id:?} to {image_id}; rebuilding runtime bundle"
         );
-        unpack(&image_id, output)?;
+        unpack(&image_id, output).await?;
         debug!(
             "Successfully unpacked image {image_id} to {}",
             output.display()
@@ -95,14 +102,14 @@ fn from_dockerfile(dockerfile: &Path, output: &Path, previous_id: Option<&str>) 
 }
 
 // Pull a named image and refresh the runtime bundle when its image ID changes.
-fn from_image(name: &str, output: &Path, previous_id: Option<&str>) -> Result<()> {
-    let image_id = pull(name)?;
+async fn from_image(name: &str, output: &Path, previous_id: Option<&str>) -> Result<()> {
+    let image_id = pull(name).await?;
     if previous_id == Some(image_id.as_str()) {
         debug!("Image ID for {name} unchanged ({image_id}); skipping unpack");
         return Ok(());
     }
     debug!("Image ID for {name} changed or missing; unpacking image");
-    unpack(&image_id, output)?;
+    unpack(&image_id, output).await?;
     debug!(
         "Successfully unpacked image {image_id} to {}",
         output.display()
@@ -111,8 +118,8 @@ fn from_image(name: &str, output: &Path, previous_id: Option<&str>) -> Result<()
 }
 
 // Read the unpacked image ID, returning None when the marker does not exist.
-fn check_id(output: &Path) -> Result<Option<String>> {
-    let id = match fs::read_to_string(output.join(".image_id")) {
+async fn check_id(output: &Path) -> Result<Option<String>> {
+    let id = match fs::read_to_string(output.join(".image_id")).await {
         Ok(id) => id,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("Failed to read bundle image ID"),
@@ -124,21 +131,28 @@ fn check_id(output: &Path) -> Result<Option<String>> {
 
 // Create a Buildah command using the executable override or PATH default.
 fn buildah_command() -> Command {
-    Command::new(std::env::var_os("YADO_BUILDAH_PATH").unwrap_or_else(|| "buildah".into()))
+    let mut command =
+        Command::new(std::env::var_os("YADO_BUILDAH_PATH").unwrap_or_else(|| "buildah".into()));
+    command.kill_on_drop(true);
+    command
 }
 
 // Create an umoci command using the executable override or PATH default.
 fn umoci_command() -> Command {
-    Command::new(std::env::var_os("YADO_UMOCI_PATH").unwrap_or_else(|| "umoci".into()))
+    let mut command =
+        Command::new(std::env::var_os("YADO_UMOCI_PATH").unwrap_or_else(|| "umoci".into()));
+    command.kill_on_drop(true);
+    command
 }
 
 // Pull an image by name and return the image ID printed to stdout.
-fn pull(name: &str) -> Result<String> {
+async fn pull(name: &str) -> Result<String> {
     let result = buildah_command()
         .args(["pull", "--policy=missing", "--", name])
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
+        .await
         .context("Failed to start Buildah pull")?;
     if !result.status.success() {
         bail!("Buildah pull failed ({}): {name}", result.status);
@@ -153,9 +167,11 @@ fn pull(name: &str) -> Result<String> {
 }
 
 // Build with cached layers and return the resulting image ID.
-fn build(dockerfile: &Path) -> Result<String> {
-    let dockerfile = fs::canonicalize(dockerfile).context("Failed to resolve Dockerfile path")?;
-    if !dockerfile.is_file() {
+async fn build(dockerfile: &Path) -> Result<String> {
+    let dockerfile = fs::canonicalize(dockerfile)
+        .await
+        .context("Failed to resolve Dockerfile path")?;
+    if !fs::metadata(&dockerfile).await?.is_file() {
         bail!("Dockerfile is not a file: {}", dockerfile.display());
     }
     let context = dockerfile.parent().context("Dockerfile has no parent")?;
@@ -169,8 +185,11 @@ fn build(dockerfile: &Path) -> Result<String> {
         .arg(&iidfile)
         .arg("--file")
         .arg(&dockerfile)
-        .arg(context))?;
-    let image_id = fs::read_to_string(iidfile).context("Failed to read image ID")?;
+        .arg(context))
+    .await?;
+    let image_id = fs::read_to_string(iidfile)
+        .await
+        .context("Failed to read image ID")?;
     let image_id = image_id.trim().trim_start_matches("sha256:");
     if image_id.is_empty() {
         bail!("Buildah returned an empty image ID");
@@ -179,16 +198,16 @@ fn build(dockerfile: &Path) -> Result<String> {
 }
 
 // Wipe the output directory and unpack a rootless OCI bundle directly there.
-fn unpack(image_id: &str, output: &Path) -> Result<()> {
+async fn unpack(image_id: &str, output: &Path) -> Result<()> {
     let image = tempfile::tempdir().context("Failed to create image staging directory")?;
     let layout = image.path().join("image");
     let mut destination = std::ffi::OsString::from("oci:");
     destination.push(&layout);
     destination.push(":latest");
-    run(buildah_command().arg("push").arg(image_id).arg(destination))?;
+    run(buildah_command().arg("push").arg(image_id).arg(destination)).await?;
 
     // Umoci requires a nonexistent destination and recreates it during unpacking.
-    match fs::remove_dir_all(output) {
+    match fs::remove_dir_all(output).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("Failed to wipe output directory"),
@@ -201,16 +220,20 @@ fn unpack(image_id: &str, output: &Path) -> Result<()> {
         .arg("--image")
         .arg(image_ref)
         .arg(output))
+    .await
     .context("Failed to unpack image into output directory")?;
-    fs::write(output.join(".image_id"), image_id).context("Failed to write bundle image ID")
+    fs::write(output.join(".image_id"), image_id)
+        .await
+        .context("Failed to write bundle image ID")
 }
 
-// Run a command with inherited output and reject unsuccessful exits.
-fn run(command: &mut Command) -> Result<()> {
+// Run a command asynchronously with inherited output and reject unsuccessful exits.
+async fn run(command: &mut Command) -> Result<()> {
     let description = format!("{command:?}");
     let status = command
         .stdin(Stdio::null())
         .status()
+        .await
         .with_context(|| format!("Failed to start {description}"))?;
     if !status.success() {
         bail!("Command failed ({status}): {description}");

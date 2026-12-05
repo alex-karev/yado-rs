@@ -19,7 +19,8 @@ pub enum ImageSource {
 /// Build a rootfs from a Dockerfile or named image, reusing matching unpacked images.
 ///
 /// The Dockerfile's parent is the build context.
-/// Requires `buildah` and `umoci` on PATH. Unpacking replaces the output directory
+/// Uses `buildah` and `umoci` from PATH unless `YADO_BUILDAH_PATH` or
+/// `YADO_UMOCI_PATH` overrides the corresponding executable. Unpacking replaces the output directory
 /// with a rootless OCI bundle containing `config.json` and `rootfs/`.
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
 pub fn build_rootfs(source: ImageSource, output: impl AsRef<Path>) -> Result<()> {
@@ -37,11 +38,7 @@ pub fn build_rootfs(source: ImageSource, output: impl AsRef<Path>) -> Result<()>
 }
 
 // Build a Dockerfile and refresh the runtime bundle when its image ID changes.
-fn from_dockerfile(
-    dockerfile: &Path,
-    output: &Path,
-    previous_id: Option<&str>,
-) -> Result<()> {
+fn from_dockerfile(dockerfile: &Path, output: &Path, previous_id: Option<&str>) -> Result<()> {
     let dockerfile = fs::canonicalize(dockerfile).context("Failed to resolve Dockerfile path")?;
     if !dockerfile.is_file() {
         bail!("Dockerfile is not a file: {}", dockerfile.display());
@@ -91,9 +88,19 @@ fn check_id(output: &Path) -> Result<Option<String>> {
     Ok(Some(id.to_owned()))
 }
 
+// Create a Buildah command using the executable override or PATH default.
+fn buildah_command() -> Command {
+    Command::new(std::env::var_os("YADO_BUILDAH_PATH").unwrap_or_else(|| "buildah".into()))
+}
+
+// Create an umoci command using the executable override or PATH default.
+fn umoci_command() -> Command {
+    Command::new(std::env::var_os("YADO_UMOCI_PATH").unwrap_or_else(|| "umoci".into()))
+}
+
 // Pull an image by name and return the image ID printed to stdout.
 fn pull(name: &str) -> Result<String> {
-    let result = Command::new("buildah")
+    let result = buildah_command()
         .args(["pull", "--policy=missing", "--", name])
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -120,7 +127,7 @@ fn build(dockerfile: &Path) -> Result<String> {
     let context = dockerfile.parent().context("Dockerfile has no parent")?;
     let image = tempfile::tempdir().context("Failed to create image staging directory")?;
     let iidfile = image.path().join("image-id");
-    run(Command::new("buildah")
+    run(buildah_command()
         .arg("build")
         .arg("--layers")
         .arg("--pull=missing")
@@ -144,10 +151,7 @@ fn unpack(image_id: &str, output: &Path) -> Result<()> {
     let mut destination = std::ffi::OsString::from("oci:");
     destination.push(&layout);
     destination.push(":latest");
-    run(Command::new("buildah")
-        .arg("push")
-        .arg(image_id)
-        .arg(destination))?;
+    run(buildah_command().arg("push").arg(image_id).arg(destination))?;
 
     // Umoci requires a nonexistent destination and recreates it during unpacking.
     match fs::remove_dir_all(output) {
@@ -157,7 +161,7 @@ fn unpack(image_id: &str, output: &Path) -> Result<()> {
     }
     let mut image_ref = layout.into_os_string();
     image_ref.push(":latest");
-    run(Command::new("umoci")
+    run(umoci_command()
         .arg("unpack")
         .arg("--rootless")
         .arg("--image")

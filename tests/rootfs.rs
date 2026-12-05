@@ -20,6 +20,11 @@ fn builds_alpine_with_curl() -> anyhow::Result<()> {
     assert!(output.join("config.json").is_file());
     assert!(output.join("rootfs/etc/alpine-release").is_file());
     assert!(output.join("rootfs/usr/bin/curl").is_file());
+    assert!(
+        !fs::read_to_string(output.join(".image_id"))?
+            .trim()
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -38,6 +43,10 @@ fn unpacks_alpine_image() -> anyhow::Result<()> {
     assert!(output.join("config.json").is_file());
     assert!(output.join("rootfs/etc/alpine-release").is_file());
     assert!(output.join("rootfs/bin/busybox").is_file());
-    assert!(!fs::read_to_string(output.join(".image_id"))?.trim().is_empty());
+    assert!(
+        !fs::read_to_string(output.join(".image_id"))?
+            .trim()
+            .is_empty()
+    );
     Ok(())
 }

@@ -9,7 +9,7 @@ use log::debug;
 
 /// Source image for an OCI runtime bundle.
 #[derive(Debug, Clone)]
-pub enum ImageSource {
+pub enum RootfsSource {
     /// Path to the Dockerfile.
     Build(PathBuf),
     /// Image name to pull from a registry or reuse from Buildah's local storage.
@@ -23,18 +23,52 @@ pub enum ImageSource {
 /// `YADO_UMOCI_PATH` overrides the corresponding executable. Unpacking replaces the output directory
 /// with a rootless OCI bundle containing `config.json` and `rootfs/`.
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
-pub fn build_rootfs(source: ImageSource, output: impl AsRef<Path>) -> Result<()> {
+/// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
+pub fn build_rootfs(source: RootfsSource, output: impl AsRef<Path>) -> Result<()> {
     let output = std::path::absolute(output.as_ref())?;
+    if skip_check(&output) {
+        return Ok(());
+    }
     let parent = output.parent().context("Output has no parent directory")?;
     fs::create_dir_all(parent).context("Failed to create output parent directory")?;
     let previous_id = check_id(&output)?;
 
     match source {
-        ImageSource::Build(dockerfile) => {
+        RootfsSource::Build(dockerfile) => {
             from_dockerfile(&dockerfile, &output, previous_id.as_deref())
         }
-        ImageSource::Image(name) => from_image(&name, &output, previous_id.as_deref()),
+        RootfsSource::Image(name) => from_image(&name, &output, previous_id.as_deref()),
     }
+}
+
+// Skip build/pull only when enabled by the environment and the rootfs output is complete.
+fn skip_check(output: &Path) -> bool {
+    if !std::env::var("YADO_SKIP_ROOTFS_CHECK").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) {
+        return false;
+    }
+
+    if output.is_dir()
+        && output.join(".image_id").is_file()
+        && output.join("config.json").is_file()
+        && output.join("rootfs").is_dir()
+    {
+        debug!(
+            "Reusing rootfs at {}; skipping build/pull checks",
+            output.display()
+        );
+        return true;
+    }
+
+    debug!(
+        "Rootfs at {} is corrupted or missing; continuing with build/pull checks",
+        output.display()
+    );
+    false
 }
 
 // Build a Dockerfile and refresh the runtime bundle when its image ID changes.

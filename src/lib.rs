@@ -1,3 +1,3 @@
 mod rootfs;
 
-pub use rootfs::{ImageSource, build_rootfs};
+pub use rootfs::{RootfsSource, build_rootfs};

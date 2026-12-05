@@ -1,5 +1,5 @@
 use std::fs;
-use yado_rs::{ImageSource, build_rootfs};
+use yado_rs::{RootfsSource, build_rootfs};
 
 // Build Alpine with curl and verify the unpacked bundle contents.
 #[test]
@@ -15,7 +15,7 @@ fn builds_alpine_with_curl() -> anyhow::Result<()> {
     )?;
     let output = temp.path().join("bundle");
 
-    build_rootfs(ImageSource::Build(dockerfile), &output)?;
+    build_rootfs(RootfsSource::Build(dockerfile), &output)?;
 
     assert!(output.join("config.json").is_file());
     assert!(output.join("rootfs/etc/alpine-release").is_file());
@@ -36,7 +36,7 @@ fn unpacks_alpine_image() -> anyhow::Result<()> {
     let output = temp.path().join("bundle");
 
     build_rootfs(
-        ImageSource::Image("docker.io/library/alpine:3.22".into()),
+        RootfsSource::Image("docker.io/library/alpine:3.22".into()),
         &output,
     )?;
 

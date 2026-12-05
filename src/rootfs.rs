@@ -9,7 +9,7 @@ use tokio::{fs, process::Command};
 
 /// Source image for an OCI runtime bundle.
 #[derive(Debug, Clone)]
-pub enum RootfsSource {
+pub enum Source {
     /// Path to the Dockerfile.
     Build(PathBuf),
     /// Image name to pull from a registry or reuse from Buildah's local storage.
@@ -25,7 +25,7 @@ pub enum RootfsSource {
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
 /// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
 /// Requires a Tokio runtime with process I/O enabled.
-pub async fn build_rootfs(source: RootfsSource, output: impl AsRef<Path>) -> Result<()> {
+pub async fn build(source: Source, output: impl AsRef<Path>) -> Result<()> {
     let output = std::path::absolute(output.as_ref())?;
     if skip_check(&output).await {
         return Ok(());
@@ -37,10 +37,10 @@ pub async fn build_rootfs(source: RootfsSource, output: impl AsRef<Path>) -> Res
     let previous_id = check_id(&output).await?;
 
     match source {
-        RootfsSource::Build(dockerfile) => {
+        Source::Build(dockerfile) => {
             from_dockerfile(&dockerfile, &output, previous_id.as_deref()).await
         }
-        RootfsSource::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
+        Source::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
     }
 }
 
@@ -85,7 +85,7 @@ async fn from_dockerfile(
         bail!("Dockerfile is not a file: {}", dockerfile.display());
     }
 
-    let image_id = build(&dockerfile).await?;
+    let image_id = build_image(&dockerfile).await?;
     if previous_id != Some(image_id.as_str()) {
         debug!(
             "Built image ID changed from {previous_id:?} to {image_id}; rebuilding runtime bundle"
@@ -167,7 +167,7 @@ async fn pull(name: &str) -> Result<String> {
 }
 
 // Build with cached layers and return the resulting image ID.
-async fn build(dockerfile: &Path) -> Result<String> {
+async fn build_image(dockerfile: &Path) -> Result<String> {
     let dockerfile = fs::canonicalize(dockerfile)
         .await
         .context("Failed to resolve Dockerfile path")?;

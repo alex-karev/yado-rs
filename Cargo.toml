@@ -3,10 +3,6 @@ name = "yado-rs"
 version = "0.1.0"
 edition = "2024"
 
-[features]
-default = []
-kernel-overlayfs = []
-
 [dependencies]
 anyhow = "1"
 log = "0.4"
@@ -15,6 +11,7 @@ oci-spec = { version = "0.8", default-features = false, features = ["runtime"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "process", "rt", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [[bench]]
 name = "agents"

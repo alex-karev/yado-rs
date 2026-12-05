@@ -23,9 +23,4 @@ impl Agent {
     {
         self.container.exec(args).await
     }
-
-    /// Stop the agent's container and remove its mounts, runtime state and storage.
-    pub async fn destroy(&mut self) -> Result<()> {
-        self.container.destroy().await
-    }
 }

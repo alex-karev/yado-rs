@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use oci_spec::runtime::{LinuxIdMappingBuilder, Spec};
 use tokio::{fs, process::Command, task::JoinSet};
-use yado_rs::{AgentBuilder, rootfs};
+use yado_rs::{AgentBuilder, cleanup, rootfs};
 
 const FILES: usize = 2_000;
 const FILE_SIZE: usize = 4_096;
@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
             .stdin(Stdio::null())
             .status()
             .await
-            .context("Failed to start kernel-overlayfs namespace worker")?;
+            .context("Failed to start OverlayFS namespace worker")?;
         ensure!(
             status.success(),
             "Kernel benchmark failed; storage retained at {}",
@@ -149,11 +149,7 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
     }
     fs::write(&config_path, serde_json::to_vec_pretty(&config)?).await?;
 
-    let backend = if cfg!(feature = "kernel-overlayfs") {
-        "kernel OverlayFS"
-    } else {
-        "fuse-overlayfs"
-    };
+    let backend = "crun-managed kernel OverlayFS";
     println!(
         "Backend: {backend}; {count} agents, concurrency {concurrency}, {FILES} files x {FILE_SIZE} bytes per phase"
     );
@@ -195,9 +191,11 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
             }
         }
     }
+    let cleanup_result = cleanup().await;
     if let Some(error) = failure {
         return Err(error);
     }
+    cleanup_result?;
     let elapsed = start.elapsed().as_secs_f64();
     println!(
         "\n{count} agent lifecycles completed in {elapsed:.3} s ({:.2} agents/s)",
@@ -217,9 +215,9 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
     Ok(())
 }
 
-// Run one filesystem workload in a fresh agent and destroy it before reporting measurements.
+// Run a filesystem workload, drop the agent and await cleanup before reporting measurements.
 async fn run_agent(directory: PathBuf) -> Result<BTreeMap<String, f64>> {
-    let mut agent = AgentBuilder::new(
+    let agent = AgentBuilder::new(
         directory.join("containers"),
         directory.join("runtime"),
         directory.join("base"),
@@ -227,7 +225,8 @@ async fn run_agent(directory: PathBuf) -> Result<BTreeMap<String, f64>> {
     .spawn()
     .await?;
     let result = agent.cmd(["/usr/local/bin/python3", "-c", WORKLOAD]).await;
-    agent.destroy().await?;
+    drop(agent);
+    cleanup().await?;
     let output = result?;
     ensure!(
         output.status.success(),

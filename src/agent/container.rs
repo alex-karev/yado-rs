@@ -1,4 +1,6 @@
-use std::{collections::HashMap, ffi::OsStr, path::PathBuf, process::Output};
+use std::{
+    collections::HashMap, ffi::OsStr, os::unix::fs::PermissionsExt, path::PathBuf, process::Output,
+};
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{
@@ -8,8 +10,6 @@ use tokio::fs;
 use uuid::Uuid;
 
 use crate::runtime::{self, Runtime};
-
-use super::mount::{mount_rootfs, unmount_rootfs};
 
 /// Container configuration for an external OCI runtime.
 pub struct Container {
@@ -120,6 +120,35 @@ impl Container {
         root.set_path(directory.join("merge"));
         root.set_readonly(Some(false));
 
+        // Let the runtime mount the writable overlay before applying other OCI mounts.
+        let lower = fs::canonicalize(self.base_rootfs.join("rootfs"))
+            .await
+            .context("Failed to resolve overlay source")?;
+        let upper = directory.join("upper");
+        let work = directory.join("work");
+        for path in [&lower, &upper, &work] {
+            let path = path.to_str().context("Overlay path is not UTF-8")?;
+            if path.contains([',', ':', '\\', '\n']) {
+                bail!("Overlay path contains unsupported mount-option characters: {path}");
+            }
+        }
+        let overlay = MountBuilder::default()
+            .destination(PathBuf::from("/"))
+            .source(PathBuf::from("overlay"))
+            .typ("overlay")
+            .options(vec![
+                format!("lowerdir={}", lower.display()),
+                format!("upperdir={}", upper.display()),
+                format!("workdir={}", work.display()),
+                "userxattr".to_owned(),
+            ])
+            .build()
+            .context("Failed to build OCI overlay mount")?;
+        config
+            .mounts_mut()
+            .get_or_insert_with(Vec::new)
+            .insert(0, overlay);
+
         // Append custom bind mounts while preserving the base OCI mounts.
         for mount in &self.mounts {
             if !mount.target.is_absolute() {
@@ -165,9 +194,6 @@ impl Container {
             .await
             .context("Failed to write container config")?;
 
-        // Mount the writable rootfs after all config preparation has succeeded.
-        mount_rootfs(self).await?;
-
         // Create runtime state and start the container with the selected runtime.
         fs::create_dir_all(&self.runtime_state)
             .await
@@ -182,30 +208,6 @@ impl Container {
         S: AsRef<OsStr>,
     {
         runtime::exec(self, args).await
-    }
-
-    /// Stop and delete the container, unmount its rootfs and remove its storage directory.
-    pub async fn destroy(&mut self) -> Result<()> {
-        let Some(id) = self.id.as_deref() else {
-            return Ok(());
-        };
-        self.cleanup(id).await?;
-        self.id = None;
-        Ok(())
-    }
-
-    // Remove runtime state, the overlay mount and storage for a specific container ID.
-    async fn cleanup(&self, id: &str) -> Result<()> {
-        // Remove runtime state before unmounting the container's rootfs.
-        runtime::destroy(self, id).await?;
-
-        // Unmount before deleting directories to avoid deleting mounted rootfs contents.
-        let directory = self.storage_path.join(id);
-        unmount_rootfs(&directory.join("merge")).await?;
-        fs::remove_dir_all(&directory)
-            .await
-            .context("Failed to delete container directory")?;
-        Ok(())
     }
 
     /// Add a read-only mount from a host source to a container target.
@@ -223,6 +225,44 @@ impl Container {
             source: source.into(),
             target: target.into(),
             readonly: false,
+        });
+    }
+}
+
+impl Drop for Container {
+    // Transfer ownership to background cleanup without blocking the dropping thread.
+    fn drop(&mut self) {
+        if self.id.is_none() {
+            return;
+        }
+
+        let mut container = std::mem::take(self);
+        // Clear the Drop trigger before scheduling, including on failure or cancellation.
+        let id = container.id.take().expect("Container ID was checked");
+        let task_id = id.clone();
+        crate::cleanup::schedule(id, async move {
+            // Stop the container and tear down runtime mounts before deleting storage.
+            runtime::destroy(&container, &task_id).await?;
+            let directory = container.storage_path.join(&task_id);
+
+            // OverlayFS creates this internal directory with mode 000, preventing rootless removal.
+            match fs::set_permissions(
+                directory.join("work/work"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .context("Failed to restore overlay work directory permissions");
+                }
+            }
+            fs::remove_dir_all(&directory)
+                .await
+                .context("Failed to delete container directory")?;
+            Ok(())
         });
     }
 }

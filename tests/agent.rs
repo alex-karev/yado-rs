@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use oci_spec::runtime::Spec;
 use tokio::fs;
-use yado_rs::{AgentBuilder, rootfs};
+use yado_rs::{AgentBuilder, cleanup, rootfs};
 
-// Spawn an Alpine agent, execute a shell command and destroy its container.
+// Spawn an Alpine agent, execute a command and await its Drop-triggered cleanup.
 #[tokio::test]
 #[ignore = "requires buildah, umoci, crun, overlay mount permissions, and network access"]
 async fn runs_command_in_alpine_agent() -> Result<()> {
@@ -31,13 +31,14 @@ async fn runs_command_in_alpine_agent() -> Result<()> {
 
     // Preserve files on failure rather than letting TempDir delete a mounted rootfs.
     temp.disable_cleanup(true);
-    let mut agent = AgentBuilder::new(&storage, &runtime_state, &base)
+    let agent = AgentBuilder::new(&storage, &runtime_state, &base)
         .spawn()
         .await?;
     let result = agent
         .cmd(["/bin/sh", "-c", "printf 'hello from alpine'"])
         .await;
-    agent.destroy().await?;
+    drop(agent);
+    cleanup().await?;
     temp.disable_cleanup(false);
 
     let output = result?;

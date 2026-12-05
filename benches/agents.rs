@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use oci_spec::runtime::Spec;
 use tokio::{fs, task::JoinSet};
-use yado_rs::{AgentBuilder, rootfs};
+use yado_rs::{AgentBuilder, cleanup, rootfs};
 
 // Prepare a shared rootfs and measure bounded concurrent agent lifecycles.
 #[tokio::main(flavor = "current_thread")]
@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
             }
         }
     }
+    let cleanup_result = cleanup().await;
     let elapsed = start.elapsed();
     if let Some(error) = failure {
         eprintln!(
@@ -76,6 +77,8 @@ async fn main() -> Result<()> {
         );
         return Err(error);
     }
+
+    cleanup_result?;
 
     let mut spawns: Vec<_> = samples.iter().map(|sample| sample.0).collect();
     let mut lifecycles: Vec<_> = samples.iter().map(|sample| sample.1).collect();
@@ -86,26 +89,27 @@ async fn main() -> Result<()> {
     );
     report("Spawn", &mut spawns);
     report(
-        "Full lifecycle (spawn + command + destroy)",
+        "Full lifecycle (spawn + command + drop + cleanup)",
         &mut lifecycles,
     );
     temp.disable_cleanup(false);
     Ok(())
 }
 
-// Spawn one agent, verify a command and explicitly destroy it before returning timings.
+// Spawn one agent, execute a command and await Drop-triggered cleanup before returning timings.
 async fn run_agent(
     storage: PathBuf,
     runtime_state: PathBuf,
     base: PathBuf,
 ) -> Result<(Duration, Duration)> {
     let start = Instant::now();
-    let mut agent = AgentBuilder::new(storage, runtime_state, base)
+    let agent = AgentBuilder::new(storage, runtime_state, base)
         .spawn()
         .await?;
     let spawn_time = start.elapsed();
     let output = agent.cmd(["/bin/sh", "-c", "printf hello"]).await;
-    agent.destroy().await?;
+    drop(agent);
+    cleanup().await?;
     let lifecycle_time = start.elapsed();
     let output = output?;
     ensure!(

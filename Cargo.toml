@@ -1,0 +1,12 @@
+[package]
+name = "yado-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+tempfile = "3"
+
+[profile.dev]
+debug = 0

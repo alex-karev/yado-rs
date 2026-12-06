@@ -20,6 +20,7 @@ pub struct Container {
     pub(crate) runtime: Box<dyn Runtime>,
     pub(crate) runtime_state: PathBuf,
     pub(crate) systemd: bool,
+    pub(crate) privileged: bool,
     pub(crate) no_new_privileges: bool,
     pub(crate) seccomp: LinuxSeccomp,
     pub(crate) seccomp_enabled: bool,
@@ -41,6 +42,7 @@ impl Default for Container {
             runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
             systemd: false,
+            privileged: false,
             no_new_privileges: true,
             seccomp: crate::spec::DEFAULT_SECCOMP.to_oci(),
             seccomp_enabled: true,
@@ -74,6 +76,11 @@ impl Container {
     /// Whether the runtime should use systemd for cgroup management.
     pub fn systemd(&self) -> bool {
         self.systemd
+    }
+
+    /// Whether privileged OCI settings are requested.
+    pub fn privileged(&self) -> bool {
+        self.privileged
     }
 
     /// Whether exec is prevented from granting new privileges.

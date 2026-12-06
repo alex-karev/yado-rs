@@ -7548,6 +7548,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dirs",
+ "libc",
  "log",
  "oci-spec",
  "rig",

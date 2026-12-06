@@ -35,6 +35,8 @@ pub struct ContainerBuilder {
     mounts: Vec<Mount>,
     masked_paths: Vec<PathBuf>,
     readonly_paths: Vec<PathBuf>,
+    apparmor: Option<String>,
+    selinux: Option<String>,
     network: bool,
     runtime_state_override: bool,
 }
@@ -85,6 +87,8 @@ impl ContainerBuilder {
             mounts: Vec::new(),
             masked_paths: Vec::new(),
             readonly_paths: Vec::new(),
+            apparmor: None,
+            selinux: None,
             network: true,
             runtime_state_override: false,
         }
@@ -114,17 +118,35 @@ impl ContainerBuilder {
 
     /// Grant all capabilities known to OCI, disable seccomp and allow new privileges.
     ///
-    /// This is a preset, not full Podman privileged mode: it does not change
-    /// devices, mounts, LSM confinement, namespaces or resource limits. Rootless
-    /// containers remain constrained by the caller's user namespace and host
-    /// permissions. Older kernels may not support every requested capability.
+    /// Requests host device nodes, an allow-all device cgroup rule, no OCI LSM
+    /// labels, and no masked or read-only paths. Does not change mount options,
+    /// namespaces or resource limits. This is not full Podman parity: rootless
+    /// containers and inherited LSM/cgroup restrictions remain constrained by
+    /// the host. Older kernels may not support every requested capability.
     ///
     /// Later `seccomp` calls re-enable filtering; later `no_new_privileges` calls
     /// override that setting. Inherited host restrictions cannot be removed.
     pub fn privileged(mut self) -> Self {
+        self.container.privileged = true;
         self.container.capabilities = Some(crate::spec::all_capabilities());
         self.container.seccomp_enabled = false;
         self.container.no_new_privileges = false;
+        self
+    }
+
+    /// Set the OCI process AppArmor profile; otherwise preserve the base profile.
+    /// Privileged mode clears this setting regardless of call order. The profile
+    /// must be available to the runtime on the host.
+    pub fn apparmor(mut self, profile: impl Into<String>) -> Self {
+        self.apparmor = Some(profile.into());
+        self
+    }
+
+    /// Set the OCI process SELinux label; otherwise preserve the base label.
+    /// Privileged mode clears this setting regardless of call order. This does
+    /// not set or relabel mounts, and requires host SELinux policy support.
+    pub fn selinux(mut self, label: impl Into<String>) -> Self {
+        self.selinux = Some(label.into());
         self
     }
 
@@ -397,6 +419,17 @@ impl ContainerBuilder {
         if let Some(rlimits) = &container.rlimits {
             process.set_rlimits(Some(rlimits.clone()));
         }
+        if container.privileged {
+            process.set_apparmor_profile(None);
+            process.set_selinux_label(None);
+        } else {
+            if let Some(profile) = self.apparmor {
+                process.set_apparmor_profile(Some(profile));
+            }
+            if let Some(label) = self.selinux {
+                process.set_selinux_label(Some(label));
+            }
+        }
         process.set_terminal(Some(false));
         process.set_no_new_privileges(Some(container.no_new_privileges));
         let (uid, gid) = container.user.unwrap_or((0, 0));
@@ -514,6 +547,19 @@ impl ContainerBuilder {
         }
         linux.set_resources(Some(container.resources.clone()));
         linux.set_seccomp(container.seccomp_enabled.then(|| container.seccomp.clone()));
+        if container.privileged {
+            linux.set_mount_label(None);
+            linux.set_masked_paths(None);
+            linux.set_readonly_paths(None);
+            linux.set_devices(Some(crate::spec::host_devices().await?));
+            let allow = oci_spec::runtime::LinuxDeviceCgroupBuilder::default()
+                .allow(true)
+                .access("rwm")
+                .build()
+                .context("Failed to configure privileged device access")?;
+            container.resources.set_devices(Some(vec![allow]));
+            linux.set_resources(Some(container.resources.clone()));
+        }
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
         if !self.network {

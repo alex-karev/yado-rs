@@ -1,5 +1,18 @@
 use tokio::fs;
-use yado_rs::rootfs;
+use yado_rs::{ContainerSource, build_rootfs};
+
+#[tokio::test]
+async fn returns_existing_rootfs_without_inspecting_it() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("unused");
+    let existing = std::path::PathBuf::from("relative/existing-bundle");
+    assert_eq!(
+        build_rootfs(ContainerSource::Rootfs(existing.clone()), &output).await?,
+        existing
+    );
+    assert!(!fs::try_exists(output).await?);
+    Ok(())
+}
 
 // Build Alpine with curl and verify the unpacked bundle contents.
 #[tokio::test]
@@ -15,7 +28,10 @@ async fn builds_alpine_with_curl() -> anyhow::Result<()> {
     ).await?;
     let output = temp.path().join("bundle");
 
-    rootfs::build(rootfs::Source::Build(dockerfile), &output).await?;
+    assert_eq!(
+        build_rootfs(ContainerSource::Build(dockerfile), &output).await?,
+        output
+    );
 
     assert!(fs::try_exists(output.join("config.json")).await?);
     assert!(fs::try_exists(output.join("rootfs/etc/alpine-release")).await?);
@@ -36,11 +52,14 @@ async fn unpacks_alpine_image() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("bundle");
 
-    rootfs::build(
-        rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
-        &output,
-    )
-    .await?;
+    assert_eq!(
+        build_rootfs(
+            ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+            &output,
+        )
+        .await?,
+        output
+    );
 
     assert!(fs::try_exists(output.join("config.json")).await?);
     assert!(fs::try_exists(output.join("rootfs/etc/alpine-release")).await?);

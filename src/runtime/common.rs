@@ -1,0 +1,68 @@
+use std::{ffi::OsString, path::Path, process::Output, time::Duration};
+
+use anyhow::{Context, Result, bail};
+
+use crate::container::Container;
+
+/// Backend for creating, executing commands in, and deleting OCI containers.
+///
+/// Select an implementation with [`crate::ContainerBuilder::runtime`]. Implementations
+/// must be thread-safe and use `#[async_trait::async_trait]` on their `impl` block;
+/// external crates need the `async-trait` dependency. Container accessors expose the
+/// ID, runtime state directory and exec configuration to the backend.
+///
+/// The builder supplies an OCI bundle with a root overlay mount and a long-lived
+/// `/bin/sleep infinity` process. A backend must support that bundle configuration.
+/// Asynchronous methods should not block the Tokio executor.
+#[async_trait::async_trait]
+pub trait Runtime: Send + Sync {
+    /// Construct a backend configured to use the given executable path or name.
+    ///
+    /// This constructor is not called by the builder; backends can also offer their
+    /// own constructors or use `Default` for additional configuration.
+    fn new(path: impl Into<String>) -> Self
+    where
+        Self: Sized;
+
+    /// Create and start the container from `bundle`, which contains `config.json`.
+    ///
+    /// The container already has an ID and runtime state directory. Destruction may
+    /// be requested even if this method fails or is cancelled partway through startup.
+    async fn spawn(&self, container: &Container, bundle: &Path) -> Result<()>;
+
+    /// Run `args` inside the container and capture its status, stdout and stderr.
+    ///
+    /// Apply the configured user, cwd and environment overrides. A nonzero command
+    /// exit status should be returned in `Output`, not treated as a backend error.
+    async fn exec(&self, container: &Container, args: Vec<OsString>) -> Result<Output>;
+
+    /// Stop the container and release runtime state and mounts for `id`.
+    ///
+    /// This may be called after a partial or failed spawn, or retried after a prior
+    /// call. Implementations should tolerate a container that is already absent.
+    /// The library removes its own container storage only after this succeeds.
+    async fn destroy(&self, container: &Container, id: &str) -> Result<()>;
+
+    /// Return an executable and argument prefix for running a shell command.
+    ///
+    /// The first element is the executable; append a shell command string as the
+    /// final argument. The resulting process must forward stdin and apply the same
+    /// user, cwd and environment overrides as [`Runtime::exec`]. This method only
+    /// constructs the prefix; it does not start a process.
+    fn transport(&self, container: &Container) -> Result<Vec<OsString>>;
+}
+
+// Read and validate the readiness timeout in seconds, defaulting to five seconds.
+pub(super) fn get_timeout() -> Result<Duration> {
+    let seconds = match std::env::var("YADO_SPAWN_TIMEOUT") {
+        Ok(value) => value
+            .parse::<u64>()
+            .context("YADO_SPAWN_TIMEOUT must be a positive integer in seconds")?,
+        Err(std::env::VarError::NotPresent) => 5,
+        Err(error) => return Err(error).context("Failed to read YADO_SPAWN_TIMEOUT"),
+    };
+    if seconds == 0 {
+        bail!("YADO_SPAWN_TIMEOUT must be greater than zero");
+    }
+    Ok(Duration::from_secs(seconds))
+}

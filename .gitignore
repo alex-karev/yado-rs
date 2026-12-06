@@ -29,3 +29,4 @@ rustc-ice-*.txt
 /target
 idea.md
 /notes.md
+srcold/

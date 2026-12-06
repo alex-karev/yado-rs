@@ -1,82 +1,174 @@
-use std::{
-    collections::HashMap, ffi::OsStr, os::unix::fs::PermissionsExt, path::PathBuf, process::Output,
-};
+use std::{os::unix::ffi::OsStrExt, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{
     Linux, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder, Spec, User,
 };
+use sha2::{Digest, Sha256};
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::runtime::{Crun, Runtime};
+use crate::{rootfs::build_rootfs, runtime::Runtime};
 
-/// Container configuration for an external OCI runtime.
-pub struct Container {
-    pub id: Option<String>,
-    pub storage_path: PathBuf,
-    pub runtime: Box<dyn Runtime>,
-    pub runtime_state: PathBuf,
-    pub base_rootfs: PathBuf,
-    pub mounts: Vec<Mount>,
-    pub network: bool,
-    pub user: Option<(u32, u32)>,
-    pub env: HashMap<String, String>,
-    pub cwd: Option<PathBuf>,
+use super::Container;
+
+/// Source used to prepare a container's base OCI bundle.
+#[derive(Debug, Clone)]
+pub enum ContainerSource {
+    /// Path to a Dockerfile; its parent is the build context.
+    Build(PathBuf),
+    /// Image name to pull or reuse from Buildah's local storage.
+    Image(String),
+    /// Existing OCI bundle containing config.json and rootfs/.
+    Rootfs(PathBuf),
 }
 
-impl Default for Container {
-    fn default() -> Self {
+/// Builder for a container and its runtime configuration.
+pub struct ContainerBuilder {
+    container: Container,
+    source: ContainerSource,
+    mounts: Vec<Mount>,
+    network: bool,
+}
+
+/// Bind mount from a host source to a container target.
+struct Mount {
+    source: PathBuf,
+    target: PathBuf,
+    readonly: bool,
+}
+
+impl ContainerBuilder {
+    /// Configure a source, using the system cache directory for container storage and state.
+    ///
+    /// # Panics
+    /// Panics if `dirs::cache_dir()` cannot resolve the system cache directory.
+    pub fn new(source: ContainerSource) -> Self {
+        let cache = dirs::cache_dir()
+            .expect("Failed to resolve system cache directory")
+            .join("yado");
+        let mut container = Container::default();
+        container.storage_path = cache.join("storage");
+        container.runtime_state = cache.join("state");
+        container.source_hash = match &source {
+            ContainerSource::Build(path) => {
+                let mut hash = Sha256::new();
+                hash.update(b"build\0");
+                hash.update(path.as_os_str().as_bytes());
+                Some(format!("{:x}", hash.finalize()))
+            }
+            ContainerSource::Image(name) => {
+                let mut hash = Sha256::new();
+                hash.update(b"image\0");
+                hash.update(name.as_bytes());
+                Some(format!("{:x}", hash.finalize()))
+            }
+            ContainerSource::Rootfs(_) => None,
+        };
         Self {
-            id: None,
-            storage_path: PathBuf::new(),
-            runtime: Box::new(Crun::default()),
-            runtime_state: PathBuf::new(),
-            base_rootfs: PathBuf::new(),
+            container,
+            source,
             mounts: Vec::new(),
             network: true,
-            user: None,
-            env: HashMap::new(),
-            cwd: None,
         }
     }
-}
 
-impl Container {
-    /// Create a container config with storage, runtime state and base rootfs paths.
-    pub fn new(
-        storage_path: impl Into<PathBuf>,
-        runtime_state: impl Into<PathBuf>,
-        base_rootfs: impl Into<PathBuf>,
-    ) -> Self {
-        let mut container = Self::default();
-        container.storage_path = storage_path.into();
-        container.runtime_state = runtime_state.into();
-        container.base_rootfs = base_rootfs.into();
-        container
+    /// Override the runtime state path.
+    pub fn runtime_state(mut self, path: impl Into<PathBuf>) -> Self {
+        self.container.runtime_state = path.into();
+        self
+    }
+
+    /// Override the writable container storage path.
+    pub fn storage_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.container.storage_path = path.into();
+        self
+    }
+
+    /// Set the container process UID and GID instead of the default root user.
+    pub fn user(mut self, uid: u32, gid: u32) -> Self {
+        self.container.user = Some((uid, gid));
+        self
+    }
+
+    /// Set an absolute working directory inside the container.
+    pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
+        self.container.cwd = Some(path.into());
+        self
+    }
+
+    /// Add or override a container environment variable while preserving image defaults.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.container.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Select a runtime backend, including a custom [`Runtime`] implementation.
+    pub fn runtime(mut self, runtime: impl Runtime + 'static) -> Self {
+        self.container.runtime = Box::new(runtime);
+        self
+    }
+
+    /// Add a read-only mount from a host source to a container target.
+    pub fn mount_ro(mut self, source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        self.mounts.push(Mount {
+            source: source.into(),
+            target: target.into(),
+            readonly: true,
+        });
+        self
+    }
+
+    /// Add a read-write mount from a host source to a container target.
+    pub fn mount_rw(mut self, source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        self.mounts.push(Mount {
+            source: source.into(),
+            target: target.into(),
+            readonly: false,
+        });
+        self
+    }
+
+    /// Share the caller's network when enabled, or isolate networking when disabled.
+    pub fn network(mut self, enabled: bool) -> Self {
+        self.network = enabled;
+        self
     }
 
     /// Prepare the rootfs and OCI config, then create and start the container.
-    pub async fn spawn(&mut self) -> Result<()> {
+    pub async fn spawn(mut self) -> Result<Container> {
+        let container = &mut self.container;
+
         // Reject repeated spawning.
-        if self.id.is_some() {
+        if container.id.is_some() {
             bail!("Container already has an ID");
         }
 
         // Generate and store the container ID.
         let id = Uuid::new_v4().to_string();
-        self.id = Some(id.clone());
+        container.id = Some(id.clone());
 
         // Create the overlay and bundle directories.
-        let directory = std::path::absolute(&self.storage_path)?.join(&id);
+        let directory = std::path::absolute(&container.storage_path)?.join(&id);
         for name in ["work", "merge", "upper", "bundle"] {
             fs::create_dir_all(directory.join(name))
                 .await
                 .with_context(|| format!("Failed to create container {name} directory"))?;
         }
 
+        // Keep generated bundles outside per-container storage so cleanup preserves them.
+        let rootfs = if let Some(hash) = &container.source_hash {
+            let base = container.storage_path.join("base").join(hash);
+            fs::create_dir_all(&base)
+                .await
+                .context("Failed to create cached rootfs directory")?;
+            build_rootfs(self.source, base).await?
+        } else {
+            build_rootfs(self.source, &directory).await?
+        };
+
         // Read and parse the base OCI config.
-        let bytes = fs::read(self.base_rootfs.join("config.json"))
+        let bytes = fs::read(rootfs.join("config.json"))
             .await
             .context("Failed to read base rootfs config")?;
         let mut config: Spec =
@@ -90,12 +182,12 @@ impl Container {
         // Keep PID 1 alive for repeated exec calls without an interactive console.
         process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
         process.set_terminal(Some(false));
-        let (uid, gid) = self.user.unwrap_or((0, 0));
+        let (uid, gid) = container.user.unwrap_or((0, 0));
         let mut user = User::default();
         user.set_uid(uid);
         user.set_gid(gid);
         process.set_user(user);
-        if let Some(cwd) = &self.cwd {
+        if let Some(cwd) = &container.cwd {
             if !cwd.is_absolute() {
                 bail!(
                     "Container working directory must be absolute: {}",
@@ -105,7 +197,7 @@ impl Container {
             process.set_cwd(cwd.clone());
         }
         let env = process.env_mut().get_or_insert_with(Vec::new);
-        for (key, value) in &self.env {
+        for (key, value) in &container.env {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
                 bail!("Invalid container environment variable: {key:?}");
             }
@@ -122,7 +214,7 @@ impl Container {
         root.set_readonly(Some(false));
 
         // Let the runtime mount the writable overlay before applying other OCI mounts.
-        let lower = fs::canonicalize(self.base_rootfs.join("rootfs"))
+        let lower = fs::canonicalize(rootfs.join("rootfs"))
             .await
             .context("Failed to resolve overlay source")?;
         let upper = directory.join("upper");
@@ -196,85 +288,13 @@ impl Container {
             .context("Failed to write container config")?;
 
         // Create runtime state and start the container with the selected runtime.
-        fs::create_dir_all(&self.runtime_state)
+        fs::create_dir_all(&container.runtime_state)
             .await
             .context("Failed to create runtime state directory")?;
-        self.runtime.spawn(self, &directory.join("bundle")).await
+        container
+            .runtime
+            .spawn(container, &directory.join("bundle"))
+            .await?;
+        Ok(self.container)
     }
-
-    /// Execute an argument vector with configured user, cwd and env, capturing output and exit status.
-    pub async fn exec<I, S>(&self, args: I) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let args = args
-            .into_iter()
-            .map(|arg| arg.as_ref().to_owned())
-            .collect();
-        self.runtime.exec(self, args).await
-    }
-
-    /// Add a read-only mount from a host source to a container target.
-    pub fn mount_ro(&mut self, source: impl Into<PathBuf>, target: impl Into<PathBuf>) {
-        self.mounts.push(Mount {
-            source: source.into(),
-            target: target.into(),
-            readonly: true,
-        });
-    }
-
-    /// Add a read-write mount from a host source to a container target.
-    pub fn mount_rw(&mut self, source: impl Into<PathBuf>, target: impl Into<PathBuf>) {
-        self.mounts.push(Mount {
-            source: source.into(),
-            target: target.into(),
-            readonly: false,
-        });
-    }
-}
-
-impl Drop for Container {
-    // Transfer ownership to background cleanup without blocking the dropping thread.
-    fn drop(&mut self) {
-        if self.id.is_none() {
-            return;
-        }
-
-        let mut container = std::mem::take(self);
-        // Clear the Drop trigger before scheduling, including on failure or cancellation.
-        let id = container.id.take().expect("Container ID was checked");
-        let task_id = id.clone();
-        crate::cleanup::schedule(id, async move {
-            // Stop the container and tear down runtime mounts before deleting storage.
-            container.runtime.destroy(&container, &task_id).await?;
-            let directory = container.storage_path.join(&task_id);
-
-            // OverlayFS creates this internal directory with mode 000, preventing rootless removal.
-            match fs::set_permissions(
-                directory.join("work/work"),
-                std::fs::Permissions::from_mode(0o700),
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .context("Failed to restore overlay work directory permissions");
-                }
-            }
-            fs::remove_dir_all(&directory)
-                .await
-                .context("Failed to delete container directory")?;
-            Ok(())
-        });
-    }
-}
-
-/// Bind mount from a host source to a container target.
-pub(crate) struct Mount {
-    source: PathBuf,
-    target: PathBuf,
-    readonly: bool,
 }

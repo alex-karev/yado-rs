@@ -8,9 +8,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use tokio::{process::Command, time::sleep};
 
-use crate::agent::container::Container;
+use crate::container::Container;
 
-use super::{Runtime, get_timeout};
+use super::{Runtime, common::get_timeout};
 
 /// Crun OCI runtime, resolved through PATH unless a custom executable is configured.
 #[derive(Default)]
@@ -91,7 +91,7 @@ impl Runtime for Crun {
         }
     }
 
-    // Let Rig's Remote append a shell line without interpreting it on the host.
+    // Return a shell transport prefix with the configured executable, identity, cwd and env.
     fn transport(&self, container: &Container) -> Result<Vec<OsString>> {
         let mut command = self.exec_command(container)?;
         command.args(["/bin/sh", "-c"]);
@@ -137,7 +137,7 @@ impl Crun {
             .context("Failed to execute command with crun")
     }
 
-    // Share executable, identity, cwd and environment options with the Remote transport.
+    // Configure command execution with the container's identity, cwd and environment.
     fn exec_command(&self, container: &Container) -> Result<Command> {
         let id = container
             .id

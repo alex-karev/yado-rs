@@ -7,8 +7,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use oci_spec::runtime::{LinuxIdMappingBuilder, Spec};
-use tokio::{fs, process::Command, task::JoinSet};
-use yado_rs::{AgentBuilder, cleanup, rootfs};
+use tokio::{fs, process::Command};
+use yado_rs::{ContainerBuilder, ContainerSource, build_rootfs};
+
+mod common;
+use common::BenchRuntime;
 
 const FILES: usize = 2_000;
 const FILE_SIZE: usize = 4_096;
@@ -66,20 +69,28 @@ measure('delete created', delete_created)
 print(json.dumps(results))
 "#;
 
-// Prepare one shared image, then run the filesystem workload in fresh agent overlays.
+struct Summary {
+    elapsed: f64,
+    means: BTreeMap<String, f64>,
+}
+
+// Prepare one shared image outside the rootless namespace, then compare runtime overlays.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--worker")) {
         let directory = PathBuf::from(args.next().context("Missing benchmark directory")?);
-        return run(&directory, true).await;
+        return compare(&directory).await;
     }
-
+    // Validate runtime selection before preparing images.
+    common::runtimes()?;
+    common::setting("YADO_BENCH_CONTAINERS", 100)?;
+    common::setting("YADO_BENCH_CONCURRENCY", 10)?;
     let mut temp = tempfile::tempdir()?;
     println!("Preparing Python Alpine image and {FILES} lower-layer files (not timed)...");
     let base = temp.path().join("base");
-    rootfs::build(
-        rootfs::Source::Image("docker.io/library/python:3.13-alpine".into()),
+    build_rootfs(
+        ContainerSource::Image("docker.io/library/python:3.13-alpine".into()),
         &base,
     )
     .await?;
@@ -90,112 +101,116 @@ async fn main() -> Result<()> {
         fs::write(lower.join(index.to_string()), &payload).await?;
     }
 
-    // Keep storage on failures rather than risk deleting through a surviving mount.
+    // Every runtime uses the same rootless namespace and prepared lower layer.
     temp.disable_cleanup(true);
     println!("Benchmark storage: {}", temp.path().display());
-    {
-        // Use the same rootless namespace setup for both backends; prepare images outside it.
-        let status = Command::new("unshare")
-            .args([
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--propagation",
-                "private",
-            ])
-            .arg(std::env::current_exe()?)
-            .arg("--worker")
-            .arg(temp.path())
-            .stdin(Stdio::null())
-            .status()
-            .await
-            .context("Failed to start OverlayFS namespace worker")?;
-        ensure!(
-            status.success(),
-            "Kernel benchmark failed; storage retained at {}",
-            temp.path().display()
-        );
-    }
+    let status = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        ])
+        .arg(std::env::current_exe()?)
+        .arg("--worker")
+        .arg(temp.path())
+        .stdin(Stdio::null())
+        .status()
+        .await
+        .context("Failed to start OverlayFS namespace worker")?;
+    ensure!(
+        status.success(),
+        "Filesystem benchmark failed; storage retained at {}",
+        temp.path().display()
+    );
     temp.disable_cleanup(false);
     Ok(())
 }
 
-// Configure the process and collect buffered filesystem timings from concurrent fresh overlays.
-async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
-    let count = setting("YADO_BENCH_AGENTS", 5)?;
-    let concurrency = setting("YADO_BENCH_CONCURRENCY", 10)?.min(count);
+// Configure namespace mappings once and run each runtime with isolated state and storage.
+async fn compare(directory: &Path) -> Result<()> {
+    let runtimes = common::runtimes()?;
+    let count = common::setting("YADO_BENCH_CONTAINERS", 100)?;
+    let concurrency = common::setting("YADO_BENCH_CONCURRENCY", 10)?.min(count);
     let base = directory.join("base");
     let config_path = base.join("config.json");
     let mut config: Spec = serde_json::from_slice(&fs::read(&config_path).await?)?;
-    if nested_userns {
-        // Namespace root maps to the invoking user's UID/GID outside the benchmark worker.
-        let linux = config
-            .linux_mut()
-            .as_mut()
-            .context("Missing OCI Linux config")?;
-        let mapping = LinuxIdMappingBuilder::default()
-            .container_id(0_u32)
-            .host_id(0_u32)
-            .size(1_u32)
-            .build()?;
-        linux.set_uid_mappings(Some(vec![mapping.clone()]));
-        linux.set_gid_mappings(Some(vec![mapping]));
-    }
+    let linux = config
+        .linux_mut()
+        .as_mut()
+        .context("Missing OCI Linux config")?;
+    let mapping = LinuxIdMappingBuilder::default()
+        .container_id(0_u32)
+        .host_id(0_u32)
+        .size(1_u32)
+        .build()?;
+    linux.set_uid_mappings(Some(vec![mapping.clone()]));
+    linux.set_gid_mappings(Some(vec![mapping]));
     fs::write(&config_path, serde_json::to_vec_pretty(&config)?).await?;
 
-    let backend = "crun-managed kernel OverlayFS";
     println!(
-        "Backend: {backend}; {count} agents, concurrency {concurrency}, {FILES} files x {FILE_SIZE} bytes per phase"
+        "Buffered I/O, no fsync, shared lower layer; phase timings exclude spawn/exec/destroy overhead."
     );
     println!(
-        "Buffered I/O, no fsync, warm shared lower layer; timings exclude spawn/exec/destroy overhead."
+        "Runtime order is sequential; shared-cache warmth and host load can affect comparisons."
     );
-    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut tasks = JoinSet::new();
-    let mut launched = 0;
-    let mut completed = 0;
-    let mut failure = None;
-    let start = Instant::now();
-    loop {
-        while failure.is_none() && launched < count && tasks.len() < concurrency {
-            tasks.spawn(run_agent(directory.to_owned()));
-            launched += 1;
-        }
-        let Some(result) = tasks.join_next().await else {
-            break;
-        };
-        match result
-            .context("Filesystem benchmark task failed")
-            .and_then(|result| result)
-        {
-            Ok(timings) => {
-                completed += 1;
-                for (phase, milliseconds) in timings {
-                    samples.entry(phase).or_default().push(milliseconds);
-                }
-                if completed % 100 == 0 || completed == count {
-                    println!("Completed {completed}/{count} agents");
-                }
-            }
+    let mut summaries = Vec::new();
+    let mut failures = Vec::new();
+    for (index, runtime) in runtimes.into_iter().enumerate() {
+        let storage = directory.join(format!("runtime-{index}"));
+        match run(runtime.clone(), &base, &storage, count, concurrency).await {
+            Ok(summary) => summaries.push((runtime.label, summary)),
             Err(error) => {
-                eprintln!("Agent failed: {error:#}");
-                if failure.is_none() {
-                    failure = Some(error);
-                }
+                eprintln!("{} failed: {error:#}", runtime.label);
+                failures.push(format!("{}: {error:#}", runtime.label));
             }
         }
     }
-    let cleanup_result = cleanup().await;
-    if let Some(error) = failure {
-        return Err(error);
+    println!("\nRuntime comparison ({count} containers each, concurrency {concurrency}):");
+    for (label, summary) in summaries {
+        println!(
+            "{label}: {:.3} s total, {:.2} containers/s",
+            summary.elapsed,
+            count as f64 / summary.elapsed
+        );
+        for (phase, mean) in summary.means {
+            println!("  {phase:18} mean {mean:9.3} ms per {FILES} files");
+        }
     }
-    cleanup_result?;
-    let elapsed = start.elapsed().as_secs_f64();
-    println!(
-        "\n{count} agent lifecycles completed in {elapsed:.3} s ({:.2} agents/s)",
-        count as f64 / elapsed
+    ensure!(
+        failures.is_empty(),
+        "Runtime benchmark failures:\n{}",
+        failures.join("\n")
     );
-    println!("{backend} results (milliseconds per {FILES} files):");
+    Ok(())
+}
+
+// Collect per-container timings while bounding full lifecycles, including destruction.
+async fn run(
+    runtime: BenchRuntime,
+    base: &Path,
+    directory: &Path,
+    count: usize,
+    concurrency: usize,
+) -> Result<Summary> {
+    println!(
+        "\nRuntime: {}; {count} containers, concurrency {concurrency}, {FILES} files x {FILE_SIZE} bytes per phase",
+        runtime.label
+    );
+    let start = Instant::now();
+    let results = common::run_jobs(count, concurrency, || {
+        run_container(runtime.clone(), base.to_owned(), directory.to_owned())
+    })
+    .await?;
+    let elapsed = start.elapsed().as_secs_f64();
+    let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for result in results {
+        for (phase, milliseconds) in result {
+            samples.entry(phase).or_default().push(milliseconds);
+        }
+    }
+    let mut means = BTreeMap::new();
     for (phase, mut timings) in samples {
         timings.sort_by(f64::total_cmp);
         let mean = timings.iter().sum::<f64>() / timings.len() as f64;
@@ -205,37 +220,43 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
             timings[0],
             timings.last().unwrap()
         );
+        means.insert(phase, mean);
     }
-    Ok(())
+    Ok(Summary { elapsed, means })
 }
 
-// Run a filesystem workload, drop the agent and await cleanup before reporting measurements.
-async fn run_agent(directory: PathBuf) -> Result<BTreeMap<String, f64>> {
-    // Benchmark container work without sending LLM requests.
-    let model = yado_rs::rig::providers::openai::OpenAI::new("unused").completion("unused");
-    let agent = AgentBuilder::new(model, directory.join("base"))
-        .container(directory.join("runtime"), directory.join("containers"))
+// Execute the workload in a fresh container and explicitly destroy it before returning.
+async fn run_container(
+    runtime: BenchRuntime,
+    base: PathBuf,
+    directory: PathBuf,
+) -> Result<BTreeMap<String, f64>> {
+    let mut container = runtime
+        .configure(
+            ContainerBuilder::new(ContainerSource::Rootfs(base))
+                .runtime_state(directory.join("state"))
+                .storage_path(directory.join("storage")),
+        )
         .spawn()
         .await?;
-    let result = agent.cmd(["/usr/local/bin/python3", "-c", WORKLOAD]).await;
-    drop(agent);
-    cleanup().await?;
+    let result = container
+        .exec(["/usr/local/bin/python3", "-c", WORKLOAD])
+        .await;
+    container.destroy().await?;
     let output = result?;
     ensure!(
         output.status.success(),
         "Filesystem workload failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).context("Invalid filesystem timings")
-}
-
-// Read a positive agent-count or concurrency setting, using its default when unset.
-fn setting(name: &str, default: usize) -> Result<usize> {
-    let value = match std::env::var(name) {
-        Ok(value) => value.parse().with_context(|| format!("Invalid {name}"))?,
-        Err(std::env::VarError::NotPresent) => default,
-        Err(error) => return Err(error).with_context(|| format!("Invalid {name}")),
-    };
-    ensure!(value > 0, "{name} must be positive");
-    Ok(value)
+    let timings: BTreeMap<String, f64> =
+        serde_json::from_slice(&output.stdout).context("Invalid filesystem timings")?;
+    ensure!(
+        timings.len() == 6
+            && timings
+                .values()
+                .all(|value| value.is_finite() && *value >= 0.0),
+        "Invalid filesystem measurements"
+    );
+    Ok(timings)
 }

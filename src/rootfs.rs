@@ -7,16 +7,13 @@ use anyhow::{Context, Result, bail};
 use log::debug;
 use tokio::{fs, process::Command};
 
-/// Source image for an OCI runtime bundle.
-#[derive(Debug, Clone)]
-pub enum Source {
-    /// Path to the Dockerfile.
-    Build(PathBuf),
-    /// Image name to pull from a registry or reuse from Buildah's local storage.
-    Image(String),
-}
+use crate::container::ContainerSource;
 
-/// Build a rootfs from a Dockerfile or named image, reusing matching unpacked images.
+/// Build a rootfs from a Dockerfile or named image, or return an existing bundle path.
+///
+/// `Rootfs` returns its path unchanged without inspecting it or the output path.
+/// For other sources, returns the absolute output path.
+/// Do not prepare or replace the same output concurrently, or while containers use it.
 ///
 /// The Dockerfile's parent is the build context.
 /// Uses `buildah` and `umoci` from PATH unless `YADO_BUILDAH_PATH` or
@@ -25,10 +22,14 @@ pub enum Source {
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
 /// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
 /// Requires a Tokio runtime with process I/O enabled.
-pub async fn build(source: Source, output: impl AsRef<Path>) -> Result<()> {
+pub async fn build_rootfs(source: ContainerSource, output: impl AsRef<Path>) -> Result<PathBuf> {
+    let source = match source {
+        ContainerSource::Rootfs(path) => return Ok(path),
+        source => source,
+    };
     let output = std::path::absolute(output.as_ref())?;
     if skip_check(&output).await {
-        return Ok(());
+        return Ok(output);
     }
     let parent = output.parent().context("Output has no parent directory")?;
     fs::create_dir_all(parent)
@@ -37,11 +38,13 @@ pub async fn build(source: Source, output: impl AsRef<Path>) -> Result<()> {
     let previous_id = check_id(&output).await?;
 
     match source {
-        Source::Build(dockerfile) => {
+        ContainerSource::Build(dockerfile) => {
             from_dockerfile(&dockerfile, &output, previous_id.as_deref()).await
         }
-        Source::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
-    }
+        ContainerSource::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
+        ContainerSource::Rootfs(_) => unreachable!("existing rootfs returned above"),
+    }?;
+    Ok(output)
 }
 
 // Skip build/pull only when enabled by the environment and the rootfs output is complete.

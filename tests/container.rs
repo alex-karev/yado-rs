@@ -61,6 +61,7 @@ async fn runs_commands_in_alpine_container(
         "docker.io/library/alpine:3.22".into(),
     ))
     .runtime(runtime)
+    .keep_alive()
     .systemd(systemd)
     .runtime_state(&runtime_state)
     .storage_path(&storage)
@@ -107,13 +108,13 @@ async fn runs_commands_in_alpine_container(
                 cgroup.trim(),
                 exec_cgroup.trim()
             );
-            let output = container.exec(["/bin/sh", "-c", "exit 23"]).await?;
-            ensure!(
-                output.status.code() == Some(23),
-                "Incorrect command exit status: {}",
-                output.status
-            );
         }
+        let output = container.exec(["/bin/sh", "-c", "exit 255"]).await?;
+        ensure!(
+            output.status.code() == Some(255),
+            "Incorrect command exit status: {}",
+            output.status
+        );
         let output = container
             .exec([
                 "/bin/sh",

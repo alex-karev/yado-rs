@@ -91,6 +91,13 @@ impl Runtime for Crun {
         }
     }
 
+    fn is_dead(&self, output: &Output) -> bool {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        output.status.code() == Some(255)
+            && stderr.starts_with("the container `")
+            && stderr.trim_end().ends_with("` is not running")
+    }
+
     // Return a shell transport prefix with the configured executable, identity, cwd and env.
     fn transport(&self, container: &Container) -> Result<Vec<OsString>> {
         let mut command = self.exec_command(container)?;

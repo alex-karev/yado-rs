@@ -104,6 +104,7 @@ async fn run_container(runtime: BenchRuntime, base: PathBuf, directory: PathBuf)
     let mut container = runtime
         .configure(
             ContainerBuilder::new(ContainerSource::Rootfs(base))
+                .keep_alive()
                 .runtime_state(directory.join("state"))
                 .storage_path(directory.join("storage")),
         )

@@ -6,7 +6,7 @@ use std::{
     process::Output,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::fs;
 
 use crate::runtime::{Crun, Runtime};
@@ -79,6 +79,10 @@ impl Container {
     }
 
     /// Execute an argument vector with configured user, cwd and env, capturing output and exit status.
+    ///
+    /// Runtime-specific stderr diagnostics identify stopped containers. Ordinary
+    /// nonzero command exits are returned in the output. Runtime diagnostics can
+    /// change between versions or be imitated by a container command.
     pub async fn exec<I, S>(&self, args: I) -> Result<Output>
     where
         I: IntoIterator<Item = S>,
@@ -88,7 +92,15 @@ impl Container {
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect();
-        self.runtime.exec(self, args).await
+        let output = self.runtime.exec(self, args).await?;
+        if !output.status.success() && self.runtime.is_dead(&output) {
+            let id = self
+                .id
+                .as_deref()
+                .context("Container has not been spawned")?;
+            bail!("Container {id} is not running");
+        }
+        Ok(output)
     }
     /// Stop the container and remove its storage, without waiting for background cleanup.
     ///

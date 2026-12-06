@@ -58,6 +58,14 @@ impl Runtime for Runc {
         self.exec_once(container, &args).await
     }
 
+    fn is_dead(&self, output: &Output) -> bool {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        output.status.code() == Some(255)
+            && stderr.starts_with("time=\"")
+            && stderr
+                .contains("level=error msg=\"exec failed: cannot exec in a stopped container\"")
+    }
+
     // Return a shell transport prefix with the configured executable, identity, cwd and env.
     fn transport(&self, container: &Container) -> Result<Vec<OsString>> {
         let mut command = self.exec_command(container)?;

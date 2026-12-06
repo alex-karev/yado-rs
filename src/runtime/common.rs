@@ -13,8 +13,9 @@ use crate::container::Container;
 /// When [`Container::systemd`] is true, a backend should use systemd for cgroup
 /// management or return an error if it cannot honor the request.
 ///
-/// The builder supplies an OCI bundle with a root overlay mount and a long-lived
-/// `/bin/sleep infinity` process. A backend must support that bundle configuration.
+/// The builder supplies an OCI bundle with a root overlay mount. Its startup
+/// command comes from the image unless the caller overrides it. A backend must
+/// support that bundle configuration.
 /// Asynchronous methods should not block the Tokio executor.
 #[async_trait::async_trait]
 pub trait Runtime: Send + Sync {
@@ -37,6 +38,14 @@ pub trait Runtime: Send + Sync {
     /// Apply the configured user, cwd and environment overrides. A nonzero command
     /// exit status should be returned in `Output`, not treated as a backend error.
     async fn exec(&self, container: &Container, args: Vec<OsString>) -> Result<Output>;
+
+    /// Identify a stopped-container diagnostic in an unsuccessful exec result.
+    ///
+    /// The default returns false. Backends should match a distinctive diagnostic,
+    /// accounting for their runtime's exit code and stderr format.
+    fn is_dead(&self, _output: &Output) -> bool {
+        false
+    }
 
     /// Stop the container and release runtime state and mounts for `id`.
     ///

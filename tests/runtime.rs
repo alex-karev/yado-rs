@@ -14,6 +14,7 @@ use yado_rs::{Container, ContainerBuilder, ContainerSource, runtime::Runtime};
 
 struct MockRuntime {
     destroyed: Arc<AtomicUsize>,
+    expected_args: Option<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -21,6 +22,7 @@ impl Runtime for MockRuntime {
     fn new(_path: impl Into<String>) -> Self {
         Self {
             destroyed: Arc::new(AtomicUsize::new(0)),
+            expected_args: None,
         }
     }
 
@@ -31,7 +33,17 @@ impl Runtime for MockRuntime {
         ensure!(container.user() == Some((10, 20)));
         ensure!(container.cwd() == Some(Path::new("/tmp")));
         ensure!(container.env().get("FOO").map(String::as_str) == Some("bar"));
-        ensure!(tokio::fs::try_exists(bundle.join("config.json")).await?);
+        let bytes = tokio::fs::read(bundle.join("config.json")).await?;
+        if let Some(expected) = &self.expected_args {
+            let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
+            ensure!(
+                config
+                    .process()
+                    .as_ref()
+                    .and_then(|process| process.args().as_ref())
+                    == Some(expected)
+            );
+        }
         Ok(())
     }
 
@@ -74,6 +86,7 @@ async fn external_runtime_can_manage_container() -> Result<()> {
         .env("FOO", "bar")
         .runtime(MockRuntime {
             destroyed: destroyed.clone(),
+            expected_args: None,
         })
         .spawn()
         .await?;
@@ -81,5 +94,45 @@ async fn external_runtime_can_manage_container() -> Result<()> {
     container.destroy().await?;
     drop(container);
     assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_command_preserves_image_or_uses_last_override() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("base");
+    tokio::fs::create_dir_all(base.join("rootfs")).await?;
+    let mut config = serde_json::to_value(oci_spec::runtime::Spec::default())?;
+    config["process"]["args"] = serde_json::json!(["/image-entrypoint", "serve"]);
+    tokio::fs::write(base.join("config.json"), serde_json::to_vec(&config)?).await?;
+    let image = vec!["/image-entrypoint", "serve"];
+    let shell = vec!["/bin/sh", "-c", "echo custom"];
+    let sleep = vec!["/bin/sh", "-c", "exec /bin/sleep infinity"];
+    for (index, expected) in [image, shell.clone(), sleep.clone(), shell, sleep]
+        .into_iter()
+        .enumerate()
+    {
+        let builder = ContainerBuilder::new(ContainerSource::Rootfs(base.clone()))
+            .runtime_state(temp.path().join("state"))
+            .storage_path(temp.path().join("storage"))
+            .user(10, 20)
+            .cwd("/tmp")
+            .env("FOO", "bar");
+        let builder = match index {
+            0 => builder,
+            1 => builder.command("echo custom"),
+            2 => builder.keep_alive(),
+            3 => builder.keep_alive().command("echo custom"),
+            _ => builder.command("echo custom").keep_alive(),
+        };
+        let mut container = builder
+            .runtime(MockRuntime {
+                destroyed: Arc::new(AtomicUsize::new(0)),
+                expected_args: Some(expected.into_iter().map(String::from).collect()),
+            })
+            .spawn()
+            .await?;
+        container.destroy().await?;
+    }
     Ok(())
 }

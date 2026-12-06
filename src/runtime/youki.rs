@@ -71,6 +71,10 @@ impl Runtime for Youki {
         }
         let state: serde_json::Value =
             serde_json::from_slice(&state.stdout).context("Failed to parse youki state")?;
+        if state.get("status").and_then(|value| value.as_str()) == Some("stopped") {
+            self.init_pid.store(0, Ordering::Release);
+            return Ok(());
+        }
         let pid = state
             .get("pid")
             .and_then(|pid| pid.as_u64())
@@ -87,6 +91,13 @@ impl Runtime for Youki {
             bail!("Container exec requires a command");
         }
         self.exec_once(container, &args).await
+    }
+
+    fn is_dead(&self, output: &Output) -> bool {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        output.status.code() == Some(255)
+            && stderr.starts_with("ERROR libcontainer::container::tenant_builder: cannot exec: invalid container state status=Stopped\n")
+            && stderr.contains("failed operation due to incompatible container status: `Stopped`")
     }
 
     // Return a shell transport prefix with the configured executable, identity, cwd and env.
@@ -205,14 +216,25 @@ impl Youki {
             .as_deref()
             .context("Container has not been spawned")?;
         let pid = self.init_pid.load(Ordering::Acquire);
-        if pid == 0 {
-            bail!("Youki container init PID is unavailable");
-        }
+        // If PID 1 has exited, invoke youki directly so its exec diagnostic
+        // can identify the stopped container without a separate state command.
+        let target = if pid == 0 {
+            None
+        } else {
+            match std::fs::metadata(format!("/proc/{pid}/ns/user")) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).context("Failed to inspect container user namespace");
+                }
+            }
+        };
         let current = std::fs::metadata("/proc/self/ns/user")
             .context("Failed to inspect current user namespace")?;
-        let target = std::fs::metadata(format!("/proc/{pid}/ns/user"))
-            .context("Failed to inspect container user namespace")?;
-        let mut command = if (current.dev(), current.ino()) == (target.dev(), target.ino()) {
+        let mut command = if target
+            .as_ref()
+            .is_none_or(|target| (current.dev(), current.ino()) == (target.dev(), target.ino()))
+        {
             self.command(container)
         } else {
             // Youki does not join the container user namespace before its PID namespace.

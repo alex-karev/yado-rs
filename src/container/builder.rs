@@ -27,6 +27,7 @@ pub enum ContainerSource {
 pub struct ContainerBuilder {
     container: Container,
     source: ContainerSource,
+    command: Option<String>,
     mounts: Vec<Mount>,
     network: bool,
 }
@@ -68,6 +69,7 @@ impl ContainerBuilder {
         Self {
             container,
             source,
+            command: None,
             mounts: Vec::new(),
             network: true,
         }
@@ -90,6 +92,23 @@ impl ContainerBuilder {
     /// This does not run systemd inside the container or configure resource limits.
     pub fn systemd(mut self, enabled: bool) -> Self {
         self.container.systemd = enabled;
+        self
+    }
+
+    /// Replace the image's startup command with a shell command (`/bin/sh -c`).
+    ///
+    /// Overrides any earlier call to `command` or [`Self::keep_alive`].
+    pub fn command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    /// Keep PID 1 alive using `exec /bin/sleep infinity` through `/bin/sh -c`.
+    ///
+    /// Requires `/bin/sh` and `/bin/sleep` in the image. Overrides any earlier
+    /// call to [`Self::command`] or `keep_alive`.
+    pub fn keep_alive(mut self) -> Self {
+        self.command = Some("exec /bin/sleep infinity".into());
         self
     }
 
@@ -187,8 +206,10 @@ impl ContainerBuilder {
             .process_mut()
             .as_mut()
             .context("Base rootfs config has no process")?;
-        // Keep PID 1 alive for repeated exec calls without an interactive console.
-        process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
+        // Preserve the image command unless the caller explicitly overrides it.
+        if let Some(command) = self.command {
+            process.set_args(Some(vec!["/bin/sh".into(), "-c".into(), command]));
+        }
         process.set_terminal(Some(false));
         let (uid, gid) = container.user.unwrap_or((0, 0));
         let mut user = User::default();

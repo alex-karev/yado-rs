@@ -1,5 +1,4 @@
-use anyhow::{Context, Result};
-use oci_spec::runtime::Spec;
+use anyhow::Result;
 use tokio::fs;
 use yado_rs::{AgentBuilder, cleanup, rootfs};
 
@@ -17,17 +16,6 @@ async fn runs_command_in_alpine_agent() -> Result<()> {
         &base,
     )
     .await?;
-
-    // Keep the container alive for exec without requiring an interactive console.
-    let config_path = base.join("config.json");
-    let mut config: Spec = serde_json::from_slice(&fs::read(&config_path).await?)?;
-    let process = config
-        .process_mut()
-        .as_mut()
-        .context("Missing OCI process")?;
-    process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
-    process.set_terminal(Some(false));
-    fs::write(&config_path, serde_json::to_vec_pretty(&config)?).await?;
 
     // Preserve files on failure rather than letting TempDir delete a mounted rootfs.
     temp.disable_cleanup(true);

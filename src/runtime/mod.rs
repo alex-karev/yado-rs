@@ -1,4 +1,4 @@
-use std::{ffi::OsStr, path::Path, process::Output, time::Duration};
+use std::{ffi::OsString, path::Path, process::Output, time::Duration};
 
 use anyhow::{Context, Result, bail};
 
@@ -6,36 +6,18 @@ use crate::agent::container::Container;
 
 mod crun;
 
-/// External OCI runtime used to execute containers.
-#[derive(Default)]
-pub enum Runtime {
-    #[default]
-    Crun,
-}
+pub use crun::Crun;
 
-// Dispatch container creation and startup to the selected runtime.
-pub(super) async fn spawn(container: &Container, bundle: &Path) -> Result<()> {
-    match container.runtime {
-        Runtime::Crun => crun::spawn(container, bundle).await,
-    }
-}
+/// Internal interface for the library's OCI runtime backends.
+#[async_trait::async_trait]
+pub(crate) trait Runtime: Send + Sync {
+    fn new(path: impl Into<String>) -> Self
+    where
+        Self: Sized;
 
-// Dispatch command execution to the selected runtime.
-pub(super) async fn exec<I, S>(container: &Container, args: I) -> Result<Output>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    match container.runtime {
-        Runtime::Crun => crun::exec(container, args).await,
-    }
-}
-
-// Dispatch container termination and runtime-state removal to the selected runtime.
-pub(super) async fn destroy(container: &Container, id: &str) -> Result<()> {
-    match container.runtime {
-        Runtime::Crun => crun::destroy(container, id).await,
-    }
+    async fn spawn(&self, container: &Container, bundle: &Path) -> Result<()>;
+    async fn exec(&self, container: &Container, args: Vec<OsString>) -> Result<Output>;
+    async fn destroy(&self, container: &Container, id: &str) -> Result<()>;
 }
 
 // Read and validate the readiness timeout in seconds, defaulting to five seconds.

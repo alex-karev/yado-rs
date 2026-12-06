@@ -49,15 +49,10 @@ impl AgentBuilder {
         self
     }
 
-    /// Set the container runtime.
-    pub fn runtime(mut self, runtime: Runtime) -> Self {
-        self.container.runtime = runtime;
-        self
-    }
-
-    /// Set a custom path to the runtime executable.
-    pub fn runtime_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.container.runtime_path = Some(path.into());
+    /// Select one of the library's runtime backends, such as `crate::runtime::Crun`.
+    #[allow(private_bounds)] // Runtime is internal; callers select the public backend structs.
+    pub fn runtime(mut self, runtime: impl Runtime + 'static) -> Self {
+        self.container.runtime = Box::new(runtime);
         self
     }
 

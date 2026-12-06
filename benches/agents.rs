@@ -4,8 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use oci_spec::runtime::Spec;
-use tokio::{fs, task::JoinSet};
+use tokio::task::JoinSet;
 use yado_rs::{AgentBuilder, cleanup, rootfs};
 
 // Prepare a shared rootfs and measure bounded concurrent agent lifecycles.
@@ -24,15 +23,6 @@ async fn main() -> Result<()> {
         &base,
     )
     .await?;
-    let config_path = base.join("config.json");
-    let mut config: Spec = serde_json::from_slice(&fs::read(&config_path).await?)?;
-    let process = config
-        .process_mut()
-        .as_mut()
-        .context("Missing OCI process")?;
-    process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
-    process.set_terminal(Some(false));
-    fs::write(config_path, serde_json::to_vec_pretty(&config)?).await?;
 
     // Preserve storage on failure instead of deleting files through a live mount.
     temp.disable_cleanup(true);

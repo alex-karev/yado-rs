@@ -127,12 +127,6 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
     let base = directory.join("base");
     let config_path = base.join("config.json");
     let mut config: Spec = serde_json::from_slice(&fs::read(&config_path).await?)?;
-    let process = config
-        .process_mut()
-        .as_mut()
-        .context("Missing OCI process")?;
-    process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
-    process.set_terminal(Some(false));
     if nested_userns {
         // Namespace root maps to the invoking user's UID/GID outside the benchmark worker.
         let linux = config

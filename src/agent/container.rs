@@ -9,14 +9,13 @@ use oci_spec::runtime::{
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::runtime::{self, Runtime};
+use crate::runtime::{Crun, Runtime};
 
 /// Container configuration for an external OCI runtime.
 pub struct Container {
     pub id: Option<String>,
     pub storage_path: PathBuf,
-    pub runtime: Runtime,
-    pub runtime_path: Option<PathBuf>,
+    pub runtime: Box<dyn Runtime>,
     pub runtime_state: PathBuf,
     pub base_rootfs: PathBuf,
     pub mounts: Vec<Mount>,
@@ -31,8 +30,7 @@ impl Default for Container {
         Self {
             id: None,
             storage_path: PathBuf::new(),
-            runtime: Runtime::default(),
-            runtime_path: None,
+            runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
             base_rootfs: PathBuf::new(),
             mounts: Vec::new(),
@@ -89,6 +87,9 @@ impl Container {
             .process_mut()
             .as_mut()
             .context("Base rootfs config has no process")?;
+        // Keep PID 1 alive for repeated exec calls without an interactive console.
+        process.set_args(Some(vec!["/bin/sleep".into(), "infinity".into()]));
+        process.set_terminal(Some(false));
         let (uid, gid) = self.user.unwrap_or((0, 0));
         let mut user = User::default();
         user.set_uid(uid);
@@ -198,7 +199,7 @@ impl Container {
         fs::create_dir_all(&self.runtime_state)
             .await
             .context("Failed to create runtime state directory")?;
-        runtime::spawn(self, &directory.join("bundle")).await
+        self.runtime.spawn(self, &directory.join("bundle")).await
     }
 
     /// Execute an argument vector with configured user, cwd and env, capturing output and exit status.
@@ -207,7 +208,11 @@ impl Container {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        runtime::exec(self, args).await
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_owned())
+            .collect();
+        self.runtime.exec(self, args).await
     }
 
     /// Add a read-only mount from a host source to a container target.
@@ -242,7 +247,7 @@ impl Drop for Container {
         let task_id = id.clone();
         crate::cleanup::schedule(id, async move {
             // Stop the container and tear down runtime mounts before deleting storage.
-            runtime::destroy(&container, &task_id).await?;
+            container.runtime.destroy(&container, &task_id).await?;
             let directory = container.storage_path.join(&task_id);
 
             // OverlayFS creates this internal directory with mode 000, preventing rootless removal.

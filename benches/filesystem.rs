@@ -211,13 +211,12 @@ async fn run(directory: &Path, nested_userns: bool) -> Result<()> {
 
 // Run a filesystem workload, drop the agent and await cleanup before reporting measurements.
 async fn run_agent(directory: PathBuf) -> Result<BTreeMap<String, f64>> {
-    let agent = AgentBuilder::new(
-        directory.join("containers"),
-        directory.join("runtime"),
-        directory.join("base"),
-    )
-    .spawn()
-    .await?;
+    // Benchmark container work without sending LLM requests.
+    let model = yado_rs::rig::providers::openai::OpenAI::new("unused").completion("unused");
+    let agent = AgentBuilder::new(model, directory.join("base"))
+        .container(directory.join("runtime"), directory.join("containers"))
+        .spawn()
+        .await?;
     let result = agent.cmd(["/usr/local/bin/python3", "-c", WORKLOAD]).await;
     drop(agent);
     cleanup().await?;

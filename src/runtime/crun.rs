@@ -91,6 +91,16 @@ impl Runtime for Crun {
         }
     }
 
+    // Let Rig's Remote append a shell line without interpreting it on the host.
+    fn transport(&self, container: &Container) -> Result<Vec<OsString>> {
+        let mut command = self.exec_command(container)?;
+        command.args(["/bin/sh", "-c"]);
+        let command = command.as_std();
+        Ok(std::iter::once(command.get_program().to_owned())
+            .chain(command.get_args().map(|arg| arg.to_owned()))
+            .collect())
+    }
+
     // Force-delete a crun container, stopping its process and removing runtime state.
     async fn destroy(&self, container: &Container, id: &str) -> Result<()> {
         let result = self
@@ -117,8 +127,18 @@ impl Crun {
         <Self as Runtime>::new(path)
     }
 
-    // Execute one crun command using the container's optional user, cwd and env.
+    // Execute one command without forwarding this process's stdin.
     async fn exec_once(&self, container: &Container, args: &[OsString]) -> Result<Output> {
+        self.exec_command(container)?
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("Failed to execute command with crun")
+    }
+
+    // Share executable, identity, cwd and environment options with the Remote transport.
+    fn exec_command(&self, container: &Container) -> Result<Command> {
         let id = container
             .id
             .as_deref()
@@ -143,14 +163,8 @@ impl Crun {
             }
             command.arg("--env").arg(format!("{key}={value}"));
         }
-        command
-            .arg("--")
-            .arg(id)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .context("Failed to execute command with crun")
+        command.arg("--").arg(id);
+        Ok(command)
     }
 
     // Create a crun command with the configured executable and runtime state path.

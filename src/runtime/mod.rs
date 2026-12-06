@@ -18,6 +18,9 @@ pub(crate) trait Runtime: Send + Sync {
     async fn spawn(&self, container: &Container, bundle: &Path) -> Result<()>;
     async fn exec(&self, container: &Container, args: Vec<OsString>) -> Result<Output>;
     async fn destroy(&self, container: &Container, id: &str) -> Result<()>;
+
+    // Command prefix accepting a shell line as its final argument, with stdin forwarded.
+    fn transport(&self, container: &Container) -> Result<Vec<OsString>>;
 }
 
 // Read and validate the readiness timeout in seconds, defaulting to five seconds.

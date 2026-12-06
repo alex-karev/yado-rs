@@ -92,8 +92,11 @@ async fn run_agent(
     runtime_state: PathBuf,
     base: PathBuf,
 ) -> Result<(Duration, Duration)> {
+    // Benchmark container work without sending LLM requests.
+    let model = yado_rs::rig::providers::openai::OpenAI::new("unused").completion("unused");
     let start = Instant::now();
-    let agent = AgentBuilder::new(storage, runtime_state, base)
+    let agent = AgentBuilder::new(model, base)
+        .container(runtime_state, storage)
         .spawn()
         .await?;
     let spawn_time = start.elapsed();

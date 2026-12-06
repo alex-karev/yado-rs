@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use tokio::fs;
 
-use crate::runtime::{Crun, Runtime};
+use crate::{
+    limits::{LinuxResources, PosixRlimit},
+    runtime::{Crun, Runtime},
+};
 
 /// Running container owned by the caller; destruction is scheduled when dropped.
 pub struct Container {
@@ -19,6 +22,8 @@ pub struct Container {
     pub(crate) runtime: Box<dyn Runtime>,
     pub(crate) runtime_state: PathBuf,
     pub(crate) systemd: bool,
+    pub(crate) resources: Option<LinuxResources>,
+    pub(crate) rlimits: Option<Vec<PosixRlimit>>,
     pub(crate) user: Option<(u32, u32)>,
     pub(crate) env: HashMap<String, String>,
     pub(crate) cwd: Option<PathBuf>,
@@ -34,6 +39,8 @@ impl Default for Container {
             runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
             systemd: false,
+            resources: None,
+            rlimits: None,
             user: None,
             env: HashMap::new(),
             cwd: None,
@@ -61,6 +68,16 @@ impl Container {
     /// Whether the runtime should use systemd for cgroup management.
     pub fn systemd(&self) -> bool {
         self.systemd
+    }
+
+    /// Explicit cgroup resource settings supplied at startup, if any.
+    pub fn resources(&self) -> Option<&LinuxResources> {
+        self.resources.as_ref()
+    }
+
+    /// Explicit POSIX process limits supplied at startup, if any.
+    pub fn rlimits(&self) -> Option<&[PosixRlimit]> {
+        self.rlimits.as_deref()
     }
 
     /// Optional UID and GID override for container commands.

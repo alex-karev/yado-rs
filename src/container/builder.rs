@@ -8,7 +8,11 @@ use sha2::{Digest, Sha256};
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::{rootfs::build_rootfs, runtime::Runtime};
+use crate::{
+    limits::{LinuxResources, PosixRlimit},
+    rootfs::build_rootfs,
+    runtime::Runtime,
+};
 
 use super::Container;
 
@@ -96,6 +100,24 @@ impl ContainerBuilder {
     /// This does not run systemd inside the container or configure resource limits.
     pub fn systemd(mut self, enabled: bool) -> Self {
         self.container.systemd = enabled;
+        self
+    }
+
+    /// Replace the base OCI cgroup resources at startup.
+    ///
+    /// Enforcement requires host controller support and cgroup delegation.
+    /// When unset, the base config's resources are preserved.
+    pub fn resources(mut self, resources: LinuxResources) -> Self {
+        self.container.resources = Some(resources);
+        self
+    }
+
+    /// Replace the base OCI process limits at startup.
+    ///
+    /// An empty list clears the base limits. These are per-process limits,
+    /// not container-wide limits. When unset, the base limits are preserved.
+    pub fn rlimits(mut self, rlimits: Vec<PosixRlimit>) -> Self {
+        self.container.rlimits = Some(rlimits);
         self
     }
 
@@ -233,6 +255,9 @@ impl ContainerBuilder {
         if let Some(command) = self.command {
             process.set_args(Some(vec!["/bin/sh".into(), "-c".into(), command]));
         }
+        if let Some(rlimits) = &container.rlimits {
+            process.set_rlimits(Some(rlimits.clone()));
+        }
         process.set_terminal(Some(false));
         let (uid, gid) = container.user.unwrap_or((0, 0));
         let mut user = User::default();
@@ -321,6 +346,9 @@ impl ContainerBuilder {
 
         // Share the caller's network when enabled; otherwise create an isolated namespace.
         let linux = config.linux_mut().get_or_insert_with(Linux::default);
+        if let Some(resources) = &container.resources {
+            linux.set_resources(Some(resources.clone()));
+        }
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
         if !self.network {

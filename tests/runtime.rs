@@ -38,6 +38,25 @@ impl Runtime for MockRuntime {
         ensure!(container.cwd() == Some(Path::new("/tmp")));
         ensure!(container.env().get("FOO").map(String::as_str) == Some("bar"));
         let bytes = tokio::fs::read(bundle.join("config.json")).await?;
+        let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
+        if let Some(resources) = container.resources() {
+            ensure!(
+                config
+                    .linux()
+                    .as_ref()
+                    .and_then(|linux| linux.resources().as_ref())
+                    == Some(resources)
+            );
+        }
+        if let Some(rlimits) = container.rlimits() {
+            ensure!(
+                config
+                    .process()
+                    .as_ref()
+                    .and_then(|process| process.rlimits().as_deref())
+                    == Some(rlimits)
+            );
+        }
         if let Some(expected) = &self.expected_args {
             let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
             ensure!(
@@ -98,6 +117,45 @@ async fn external_runtime_can_manage_container() -> Result<()> {
     container.destroy().await?;
     drop(container);
     assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_are_applied_to_oci_config() -> Result<()> {
+    use yado_rs::limits::{LinuxResources, PosixRlimit};
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("base");
+    tokio::fs::create_dir_all(base.join("rootfs")).await?;
+    tokio::fs::write(
+        base.join("config.json"),
+        serde_json::to_vec(&oci_spec::runtime::Spec::default())?,
+    )
+    .await?;
+    let resources: LinuxResources = serde_json::from_value(serde_json::json!({
+        "memory": { "limit": 268435456 },
+        "cpu": { "quota": 50000, "period": 100000 },
+        "pids": { "limit": 64 }
+    }))?;
+    let nofile: PosixRlimit = serde_json::from_value(serde_json::json!({
+        "type": "RLIMIT_NOFILE", "soft": 512, "hard": 1024
+    }))?;
+    for rlimits in [vec![nofile], vec![]] {
+        let mut container = ContainerBuilder::new(ContainerSource::Rootfs(base.clone()))
+            .runtime_state(temp.path().join("state"))
+            .storage_path(temp.path().join("storage"))
+            .user(10, 20)
+            .cwd("/tmp")
+            .env("FOO", "bar")
+            .resources(resources.clone())
+            .rlimits(rlimits.clone())
+            .runtime(MockRuntime::new("unused"))
+            .spawn()
+            .await?;
+        assert_eq!(container.resources(), Some(&resources));
+        assert_eq!(container.rlimits(), Some(rlimits.as_slice()));
+        container.destroy().await?;
+    }
     Ok(())
 }
 

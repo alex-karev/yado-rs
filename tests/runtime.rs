@@ -19,6 +19,10 @@ struct MockRuntime {
 
 #[async_trait::async_trait]
 impl Runtime for MockRuntime {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
     fn new(_path: impl Into<String>) -> Self {
         Self {
             destroyed: Arc::new(AtomicUsize::new(0)),

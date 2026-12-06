@@ -22,6 +22,10 @@ pub struct Runc {
 
 #[async_trait::async_trait]
 impl Runtime for Runc {
+    fn name(&self) -> &str {
+        "runc"
+    }
+
     fn new(path: impl Into<String>) -> Self {
         Self {
             path: Some(path.into()),

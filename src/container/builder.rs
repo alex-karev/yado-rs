@@ -30,6 +30,7 @@ pub struct ContainerBuilder {
     command: Option<String>,
     mounts: Vec<Mount>,
     network: bool,
+    runtime_state_override: bool,
 }
 
 /// Bind mount from a host source to a container target.
@@ -72,12 +73,15 @@ impl ContainerBuilder {
             command: None,
             mounts: Vec::new(),
             network: true,
+            runtime_state_override: false,
         }
     }
 
-    /// Override the runtime state path.
+    /// Override the runtime state path, used unchanged regardless of the runtime.
+    /// Defaults to `<system cache>/yado/state/<runtime name>`.
     pub fn runtime_state(mut self, path: impl Into<PathBuf>) -> Self {
         self.container.runtime_state = path.into();
+        self.runtime_state_override = true;
         self
     }
 
@@ -162,8 +166,27 @@ impl ContainerBuilder {
         self
     }
 
+    // Resolve only after the final runtime selection, preserving explicit paths.
+    fn resolve_runtime_state(&mut self) -> Result<()> {
+        if !self.runtime_state_override {
+            let name = self.container.runtime.name();
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            {
+                bail!("Invalid runtime name: {name:?}; expected a filesystem-safe path component");
+            }
+            self.container.runtime_state.push(name);
+        }
+        Ok(())
+    }
+
     /// Prepare the rootfs and OCI config, then create and start the container.
     pub async fn spawn(mut self) -> Result<Container> {
+        self.resolve_runtime_state()?;
         let container = &mut self.container;
 
         // Reject repeated spawning.

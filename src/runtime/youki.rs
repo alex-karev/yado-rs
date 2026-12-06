@@ -29,6 +29,10 @@ pub struct Youki {
 
 #[async_trait::async_trait]
 impl Runtime for Youki {
+    fn name(&self) -> &str {
+        "youki"
+    }
+
     fn new(path: impl Into<String>) -> Self {
         Self {
             path: Some(path.into()),

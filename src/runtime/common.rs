@@ -19,6 +19,13 @@ use crate::container::Container;
 /// Asynchronous methods should not block the Tokio executor.
 #[async_trait::async_trait]
 pub trait Runtime: Send + Sync {
+    /// Stable backend name used for the default runtime state directory.
+    ///
+    /// Must contain only ASCII letters, digits, `-`, `_` or `.`, and must not
+    /// be empty, `.` or `..`.
+    /// Use the same name regardless of a custom executable path.
+    fn name(&self) -> &str;
+
     /// Construct a backend configured to use the given executable path or name.
     ///
     /// This constructor is not called by the builder; backends can also offer their

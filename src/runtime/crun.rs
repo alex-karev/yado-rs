@@ -20,6 +20,10 @@ pub struct Crun {
 
 #[async_trait::async_trait]
 impl Runtime for Crun {
+    fn name(&self) -> &str {
+        "crun"
+    }
+
     fn new(path: impl Into<String>) -> Self {
         Self {
             path: Some(path.into()),

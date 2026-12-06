@@ -2,18 +2,27 @@ use std::future::Future;
 
 use anyhow::{Context, Result, ensure};
 use tokio::task::JoinSet;
-use yado_rs::{ContainerBuilder, cleanup, runtime::Crun};
+use yado_rs::{
+    ContainerBuilder, cleanup,
+    runtime::{Crun, Runc, Youki},
+};
 
 /// A supported backend and its executable; one entry in YADO_BENCH_RUNTIMES.
 #[derive(Clone)]
 pub struct BenchRuntime {
     pub label: String,
     executable: String,
+    backend: String,
 }
 
 impl BenchRuntime {
     pub fn configure(&self, builder: ContainerBuilder) -> ContainerBuilder {
-        builder.runtime(Crun::new(self.executable.clone()))
+        match self.backend.as_str() {
+            "crun" => builder.runtime(Crun::new(self.executable.clone())),
+            "runc" => builder.runtime(Runc::new(self.executable.clone())),
+            "youki" => builder.runtime(Youki::new(self.executable.clone())),
+            _ => unreachable!("runtime selection is validated"),
+        }
     }
 }
 
@@ -21,7 +30,7 @@ impl BenchRuntime {
 pub fn runtimes() -> Result<Vec<BenchRuntime>> {
     let value = match std::env::var("YADO_BENCH_RUNTIMES") {
         Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => "crun".into(),
+        Err(std::env::VarError::NotPresent) => "crun,runc,youki".into(),
         Err(error) => return Err(error).context("Invalid YADO_BENCH_RUNTIMES"),
     };
     value
@@ -34,8 +43,8 @@ pub fn runtimes() -> Result<Vec<BenchRuntime>> {
             );
             let (backend, executable) = entry.split_once('=').unwrap_or((entry, entry));
             ensure!(
-                backend.trim() == "crun",
-                "Unsupported runtime {backend:?}; available backends: crun"
+                matches!(backend.trim(), "crun" | "runc" | "youki"),
+                "Unsupported runtime {backend:?}; available backends: crun, runc, youki"
             );
             let executable = executable.trim();
             ensure!(
@@ -45,6 +54,7 @@ pub fn runtimes() -> Result<Vec<BenchRuntime>> {
             Ok(BenchRuntime {
                 label: entry.into(),
                 executable: executable.into(),
+                backend: backend.trim().into(),
             })
         })
         .collect()

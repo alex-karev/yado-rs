@@ -1,11 +1,30 @@
 use anyhow::{Result, ensure};
 use tokio::fs;
-use yado_rs::{ContainerBuilder, ContainerSource, cleanup};
+use yado_rs::{
+    ContainerBuilder, ContainerSource, cleanup,
+    runtime::{Crun, Runc, Runtime, Youki},
+};
 
-// Spawn an Alpine container, execute commands and await its Drop-triggered cleanup.
 #[tokio::test]
 #[ignore = "requires buildah, umoci, crun, overlay mount permissions, and network access"]
-async fn runs_commands_in_alpine_container() -> Result<()> {
+async fn crun_executes_commands() -> Result<()> {
+    runs_commands_in_alpine_container(Crun::default()).await
+}
+
+#[tokio::test]
+#[ignore = "requires buildah, umoci, runc, overlay mount permissions, and network access"]
+async fn runc_executes_commands() -> Result<()> {
+    runs_commands_in_alpine_container(Runc::default()).await
+}
+
+#[tokio::test]
+#[ignore = "requires buildah, umoci, youki, overlay mount permissions, and network access"]
+async fn youki_executes_commands() -> Result<()> {
+    runs_commands_in_alpine_container(Youki::default()).await
+}
+
+// Exercise the same exec and Drop cleanup behavior with each runtime.
+async fn runs_commands_in_alpine_container(runtime: impl Runtime + 'static) -> Result<()> {
     let mut temp = tempfile::tempdir()?;
     let storage = temp.path().join("containers");
     let runtime_state = temp.path().join("runtime");
@@ -15,6 +34,7 @@ async fn runs_commands_in_alpine_container() -> Result<()> {
     let container = ContainerBuilder::new(ContainerSource::Image(
         "docker.io/library/alpine:3.22".into(),
     ))
+    .runtime(runtime)
     .runtime_state(&runtime_state)
     .storage_path(&storage)
     .spawn()

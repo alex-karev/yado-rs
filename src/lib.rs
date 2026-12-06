@@ -1,8 +1,8 @@
 mod cleanup;
 mod container;
-pub mod limits;
 mod rootfs;
 pub mod runtime;
+pub mod spec;
 
 pub use cleanup::cleanup;
 pub use container::{Container, ContainerBuilder, ContainerSource};

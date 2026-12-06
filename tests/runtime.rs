@@ -39,15 +39,20 @@ impl Runtime for MockRuntime {
         ensure!(container.env().get("FOO").map(String::as_str) == Some("bar"));
         let bytes = tokio::fs::read(bundle.join("config.json")).await?;
         let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
-        if let Some(resources) = container.resources() {
-            ensure!(
-                config
-                    .linux()
-                    .as_ref()
-                    .and_then(|linux| linux.resources().as_ref())
-                    == Some(resources)
-            );
-        }
+        ensure!(
+            config
+                .linux()
+                .as_ref()
+                .and_then(|linux| linux.seccomp().as_ref())
+                == Some(container.seccomp())
+        );
+        ensure!(
+            config
+                .linux()
+                .as_ref()
+                .and_then(|linux| linux.resources().as_ref())
+                == Some(container.resources())
+        );
         if let Some(rlimits) = container.rlimits() {
             ensure!(
                 config
@@ -121,8 +126,43 @@ async fn external_runtime_can_manage_container() -> Result<()> {
 }
 
 #[tokio::test]
+async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
+    use yado_rs::spec::{LinuxSeccompAction, LinuxSeccompBuilder, LinuxSyscallBuilder};
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("base");
+    tokio::fs::create_dir_all(base.join("rootfs")).await?;
+    let mut config = serde_json::to_value(oci_spec::runtime::Spec::default())?;
+    config["linux"]["seccomp"] = serde_json::json!({"defaultAction": "SCMP_ACT_KILL"});
+    tokio::fs::write(base.join("config.json"), serde_json::to_vec(&config)?).await?;
+    let profile = LinuxSeccompBuilder::default()
+        .default_action(LinuxSeccompAction::ScmpActAllow)
+        .syscalls(vec![
+            LinuxSyscallBuilder::default()
+                .names(vec!["ptrace".to_owned()])
+                .action(LinuxSeccompAction::ScmpActErrno)
+                .errno_ret(1u32)
+                .build()?,
+        ])
+        .build()?;
+    let mut container = ContainerBuilder::new(ContainerSource::Rootfs(base))
+        .runtime_state(temp.path().join("state"))
+        .storage_path(temp.path().join("storage"))
+        .user(10, 20)
+        .cwd("/tmp")
+        .env("FOO", "bar")
+        .seccomp(|default| *default = profile.clone())
+        .runtime(MockRuntime::new("unused"))
+        .spawn()
+        .await?;
+    assert_eq!(container.seccomp(), &profile);
+    container.destroy().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn limits_are_applied_to_oci_config() -> Result<()> {
-    use yado_rs::limits::{LinuxResources, PosixRlimit};
+    use yado_rs::spec::{LinuxResources, PosixRlimit};
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -147,12 +187,14 @@ async fn limits_are_applied_to_oci_config() -> Result<()> {
             .user(10, 20)
             .cwd("/tmp")
             .env("FOO", "bar")
-            .resources(resources.clone())
+            .resources(|defaults| *defaults = resources.clone())
             .rlimits(rlimits.clone())
             .runtime(MockRuntime::new("unused"))
             .spawn()
             .await?;
-        assert_eq!(container.resources(), Some(&resources));
+        let mut expected = resources.clone();
+        expected.set_devices(Some(vec![])); // Preserved from the base OCI config.
+        assert_eq!(container.resources(), &expected);
         assert_eq!(container.rlimits(), Some(rlimits.as_slice()));
         container.destroy().await?;
     }

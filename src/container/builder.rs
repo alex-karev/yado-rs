@@ -1,18 +1,18 @@
-use std::{os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{
-    Linux, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder, Spec, User,
+    Capability, Linux, LinuxCapabilities, LinuxNamespaceBuilder, LinuxNamespaceType,
+    LinuxResources, LinuxSeccomp, MountBuilder, PosixRlimit, Spec, User,
 };
 use sha2::{Digest, Sha256};
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::{
-    limits::{LinuxResources, PosixRlimit},
-    rootfs::build_rootfs,
-    runtime::Runtime,
-};
+use crate::{rootfs::build_rootfs, runtime::Runtime};
 
 use super::Container;
 
@@ -33,6 +33,8 @@ pub struct ContainerBuilder {
     source: ContainerSource,
     command: Option<String>,
     mounts: Vec<Mount>,
+    masked_paths: Vec<PathBuf>,
+    readonly_paths: Vec<PathBuf>,
     network: bool,
     runtime_state_override: bool,
 }
@@ -46,6 +48,11 @@ struct Mount {
 
 impl ContainerBuilder {
     /// Configure a source, using the system cache directory for container storage and state.
+    ///
+    /// Starts with the bundled native-architecture seccomp policy inspired by
+    /// Podman. It replaces any profile in the base bundle. Calling
+    /// [`Self::add_cap`] also updates capability-dependent seccomp rules.
+    /// Default resources impose no CPU, memory or PID cap.
     ///
     /// # Panics
     /// Panics if `dirs::cache_dir()` cannot resolve the system cache directory.
@@ -76,6 +83,8 @@ impl ContainerBuilder {
             source,
             command: None,
             mounts: Vec::new(),
+            masked_paths: Vec::new(),
+            readonly_paths: Vec::new(),
             network: true,
             runtime_state_override: false,
         }
@@ -103,12 +112,109 @@ impl ContainerBuilder {
         self
     }
 
-    /// Replace the base OCI cgroup resources at startup.
+    /// Grant all capabilities known to OCI, disable seccomp and allow new privileges.
+    ///
+    /// This is a preset, not full Podman privileged mode: it does not change
+    /// devices, mounts, LSM confinement, namespaces or resource limits. Rootless
+    /// containers remain constrained by the caller's user namespace and host
+    /// permissions. Older kernels may not support every requested capability.
+    ///
+    /// Later `seccomp` calls re-enable filtering; later `no_new_privileges` calls
+    /// override that setting. Inherited host restrictions cannot be removed.
+    pub fn privileged(mut self) -> Self {
+        self.container.capabilities = Some(crate::spec::all_capabilities());
+        self.container.seccomp_enabled = false;
+        self.container.no_new_privileges = false;
+        self
+    }
+
+    /// Prevent exec from granting new privileges, such as through setuid binaries.
+    /// Enabled by default. Disabling this cannot undo an inherited host restriction.
+    pub fn no_new_privileges(mut self, enabled: bool) -> Self {
+        self.container.no_new_privileges = enabled;
+        self
+    }
+
+    /// Modify the bundled default OCI seccomp profile.
+    ///
+    /// Replace it inside the closure with `*profile = custom_profile` if needed.
+    /// The resulting profile replaces any profile in the base bundle. Enforcement
+    /// requires runtime and kernel seccomp support. Re-enables filtering after
+    /// `privileged`, starting from the profile retained before that call.
+    pub fn seccomp(mut self, configure: impl FnOnce(&mut LinuxSeccomp)) -> Self {
+        self.container.seccomp_enabled = true;
+        configure(&mut self.container.seccomp);
+        self
+    }
+
+    /// Add a capability, for example `Capability::NetRaw`, and sync seccomp exceptions.
+    ///
+    /// Repeated additions are idempotent.
+    ///
+    /// Adds to bounding, permitted and effective sets, starting from
+    /// `LinuxCapabilities::default()` on the first call. The resulting settings
+    /// replace the base process capabilities. Inheritable and ambient sets are
+    /// unchanged.
+    ///
+    /// Seccomp exceptions use the bounding set. Exact bundled capability rules
+    /// are replaced; unrelated custom rules are preserved. Call `seccomp` after
+    /// this method to override those decisions. Kernel and namespace restrictions
+    /// still apply.
+    pub fn add_cap(mut self, capability: Capability) -> Self {
+        let capabilities = self
+            .container
+            .capabilities
+            .get_or_insert_with(LinuxCapabilities::default);
+        let mut bounding = capabilities.bounding().clone().unwrap_or_default();
+        bounding.insert(capability);
+        capabilities.set_bounding(Some(bounding));
+        let mut permitted = capabilities.permitted().clone().unwrap_or_default();
+        permitted.insert(capability);
+        capabilities.set_permitted(Some(permitted));
+        let mut effective = capabilities.effective().clone().unwrap_or_default();
+        effective.insert(capability);
+        capabilities.set_effective(Some(effective));
+        crate::spec::apply_capabilities(&mut self.container.seccomp, capabilities);
+        self
+    }
+
+    /// Remove a capability from all OCI capability sets and sync seccomp exceptions.
+    ///
+    /// The first capability change starts from `LinuxCapabilities::default()`,
+    /// not the base bundle's capabilities. Repeated removals are idempotent.
+    /// Dropping a capability does not re-enable seccomp after `privileged()`;
+    /// call `seccomp()` explicitly to enable filtering again.
+    pub fn drop_cap(mut self, capability: Capability) -> Self {
+        let capabilities = self
+            .container
+            .capabilities
+            .get_or_insert_with(LinuxCapabilities::default);
+        let mut bounding = capabilities.bounding().clone().unwrap_or_default();
+        bounding.remove(&capability);
+        capabilities.set_bounding(Some(bounding));
+        let mut permitted = capabilities.permitted().clone().unwrap_or_default();
+        permitted.remove(&capability);
+        capabilities.set_permitted(Some(permitted));
+        let mut effective = capabilities.effective().clone().unwrap_or_default();
+        effective.remove(&capability);
+        capabilities.set_effective(Some(effective));
+        let mut inheritable = capabilities.inheritable().clone().unwrap_or_default();
+        inheritable.remove(&capability);
+        capabilities.set_inheritable(Some(inheritable));
+        let mut ambient = capabilities.ambient().clone().unwrap_or_default();
+        ambient.remove(&capability);
+        capabilities.set_ambient(Some(ambient));
+        crate::spec::apply_capabilities(&mut self.container.seccomp, capabilities);
+        self
+    }
+
+    /// Modify the default OCI resource settings, which impose no CPU, memory or PID cap.
     ///
     /// Enforcement requires host controller support and cgroup delegation.
-    /// When unset, the base config's resources are preserved.
-    pub fn resources(mut self, resources: LinuxResources) -> Self {
-        self.container.resources = Some(resources);
+    /// Replaces base resource settings, except device rules are preserved when
+    /// `devices` is unset. Set `devices` to an empty list to explicitly clear them.
+    pub fn resources(mut self, configure: impl FnOnce(&mut LinuxResources)) -> Self {
+        configure(&mut self.container.resources);
         self
     }
 
@@ -182,6 +288,24 @@ impl ContainerBuilder {
         self
     }
 
+    /// Mask a path inside the container, preserving paths already in the base bundle.
+    ///
+    /// The path must be UTF-8, absolute, not `/`, and contain no `..` or NUL.
+    /// Validation occurs at spawn. Duplicate paths are ignored.
+    pub fn mask_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.masked_paths.push(path.into());
+        self
+    }
+
+    /// Make a path read-only inside the container, preserving base bundle paths.
+    ///
+    /// The path must be UTF-8, absolute, not `/`, and contain no `..` or NUL.
+    /// Validation occurs at spawn. Duplicate paths are ignored.
+    pub fn readonly_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.readonly_paths.push(path.into());
+        self
+    }
+
     /// Share the caller's network when enabled, or isolate networking when disabled.
     pub fn network(mut self, enabled: bool) -> Self {
         self.network = enabled;
@@ -209,6 +333,18 @@ impl ContainerBuilder {
     /// Prepare the rootfs and OCI config, then create and start the container.
     pub async fn spawn(mut self) -> Result<Container> {
         self.resolve_runtime_state()?;
+        for path in self.masked_paths.iter().chain(&self.readonly_paths) {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+                || path.as_os_str().as_bytes().contains(&0)
+                || path.to_str().is_none()
+                || path == Path::new("/")
+            {
+                bail!("Invalid restricted container path: {}", path.display());
+            }
+        }
         let container = &mut self.container;
 
         // Reject repeated spawning.
@@ -255,10 +391,14 @@ impl ContainerBuilder {
         if let Some(command) = self.command {
             process.set_args(Some(vec!["/bin/sh".into(), "-c".into(), command]));
         }
+        if let Some(capabilities) = &container.capabilities {
+            process.set_capabilities(Some(capabilities.clone()));
+        }
         if let Some(rlimits) = &container.rlimits {
             process.set_rlimits(Some(rlimits.clone()));
         }
         process.set_terminal(Some(false));
+        process.set_no_new_privileges(Some(container.no_new_privileges));
         let (uid, gid) = container.user.unwrap_or((0, 0));
         let mut user = User::default();
         user.set_uid(uid);
@@ -346,9 +486,34 @@ impl ContainerBuilder {
 
         // Share the caller's network when enabled; otherwise create an isolated namespace.
         let linux = config.linux_mut().get_or_insert_with(Linux::default);
-        if let Some(resources) = &container.resources {
-            linux.set_resources(Some(resources.clone()));
+
+        if !self.masked_paths.is_empty() {
+            let paths = linux.masked_paths_mut().get_or_insert_with(Vec::new);
+            for path in &self.masked_paths {
+                let path = path.to_str().context("Restricted path is not UTF-8")?;
+                if !paths.iter().any(|existing| existing == path) {
+                    paths.push(path.to_owned());
+                }
+            }
         }
+        if !self.readonly_paths.is_empty() {
+            let paths = linux.readonly_paths_mut().get_or_insert_with(Vec::new);
+            for path in &self.readonly_paths {
+                let path = path.to_str().context("Restricted path is not UTF-8")?;
+                if !paths.iter().any(|existing| existing == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        if container.resources.devices().is_none() {
+            let devices = linux
+                .resources()
+                .as_ref()
+                .and_then(|resources| resources.devices().clone());
+            container.resources.set_devices(devices);
+        }
+        linux.set_resources(Some(container.resources.clone()));
+        linux.set_seccomp(container.seccomp_enabled.then(|| container.seccomp.clone()));
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
         if !self.network {

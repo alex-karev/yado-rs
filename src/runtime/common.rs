@@ -9,7 +9,9 @@ use crate::container::Container;
 /// Select an implementation with [`crate::ContainerBuilder::runtime`]. Implementations
 /// must be thread-safe and use `#[async_trait::async_trait]` on their `impl` block;
 /// external crates need the `async-trait` dependency. Container accessors expose the
-/// ID, runtime state directory and exec configuration to the backend.
+/// ID, runtime state directory, systemd selection and exec configuration to the backend.
+/// When [`Container::systemd`] is true, a backend should use systemd for cgroup
+/// management or return an error if it cannot honor the request.
 ///
 /// The builder supplies an OCI bundle with a root overlay mount and a long-lived
 /// `/bin/sleep infinity` process. A backend must support that bundle configuration.

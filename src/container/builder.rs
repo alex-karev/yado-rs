@@ -85,6 +85,14 @@ impl ContainerBuilder {
         self
     }
 
+    /// Request systemd cgroup management. Disabled by default; false leaves the runtime default.
+    ///
+    /// This does not run systemd inside the container or configure resource limits.
+    pub fn systemd(mut self, enabled: bool) -> Self {
+        self.container.systemd = enabled;
+        self
+    }
+
     /// Set the container process UID and GID instead of the default root user.
     pub fn user(mut self, uid: u32, gid: u32) -> Self {
         self.container.user = Some((uid, gid));

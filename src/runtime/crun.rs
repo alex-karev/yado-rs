@@ -172,6 +172,9 @@ impl Crun {
         let executable = self.path.as_deref().unwrap_or("crun");
         let mut command = Command::new(executable);
         command.arg("--root").arg(&container.runtime_state);
+        if container.systemd() {
+            command.arg("--systemd-cgroup");
+        }
         command.kill_on_drop(true);
         command
     }

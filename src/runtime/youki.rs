@@ -226,6 +226,9 @@ impl Youki {
             ]);
             command.arg(self.path.as_deref().unwrap_or("youki"));
             command.arg("--root").arg(&container.runtime_state);
+            if container.systemd() {
+                command.arg("--systemd-cgroup");
+            }
             command.kill_on_drop(true);
             command
         };
@@ -257,6 +260,9 @@ impl Youki {
         let executable = self.path.as_deref().unwrap_or("youki");
         let mut command = Command::new(executable);
         command.arg("--root").arg(&container.runtime_state);
+        if container.systemd() {
+            command.arg("--systemd-cgroup");
+        }
         command.kill_on_drop(true);
         command
     }

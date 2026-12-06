@@ -12,6 +12,9 @@ use crate::container::Container;
 use super::Runtime;
 
 /// Runc OCI runtime, resolved through PATH unless a custom executable is configured.
+///
+/// Systemd-managed exec uses `systemd-run` to start runc in the manager's
+/// delegated cgroup subtree. This requires access to the appropriate systemd bus.
 #[derive(Default)]
 pub struct Runc {
     path: Option<String>,
@@ -107,7 +110,33 @@ impl Runc {
             .id
             .as_deref()
             .context("Container has not been spawned")?;
-        let mut command = self.command(container);
+        let mut command = if container.systemd() {
+            // Rootless runc silently ignores cgroup migration errors. Starting it
+            // within the user manager's delegated subtree lets it join the scope.
+            let status = std::fs::read_to_string("/proc/self/status")
+                .context("Failed to read process credentials")?;
+            let uid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|value| value.split_whitespace().nth(1))
+                .context("Failed to determine effective UID")?
+                .parse::<u32>()
+                .context("Invalid effective UID")?;
+            let mut command = Command::new("systemd-run");
+            if uid != 0 {
+                command.args(["--user", "--slice=user.slice"]);
+            }
+            command.args(["--scope", "--quiet", "--"]);
+            command.arg(self.path.as_deref().unwrap_or("runc"));
+            command
+                .arg("--root")
+                .arg(&container.runtime_state)
+                .arg("--systemd-cgroup");
+            command.kill_on_drop(true);
+            command
+        } else {
+            self.command(container)
+        };
         command.arg("exec");
         if let Some((uid, gid)) = container.user {
             command.arg("--user").arg(format!("{uid}:{gid}"));
@@ -136,6 +165,9 @@ impl Runc {
         let executable = self.path.as_deref().unwrap_or("runc");
         let mut command = Command::new(executable);
         command.arg("--root").arg(&container.runtime_state);
+        if container.systemd() {
+            command.arg("--systemd-cgroup");
+        }
         command.kill_on_drop(true);
         command
     }

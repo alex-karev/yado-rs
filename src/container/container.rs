@@ -18,6 +18,7 @@ pub struct Container {
     pub(crate) source_hash: Option<String>,
     pub(crate) runtime: Box<dyn Runtime>,
     pub(crate) runtime_state: PathBuf,
+    pub(crate) systemd: bool,
     pub(crate) user: Option<(u32, u32)>,
     pub(crate) env: HashMap<String, String>,
     pub(crate) cwd: Option<PathBuf>,
@@ -32,6 +33,7 @@ impl Default for Container {
             source_hash: None,
             runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
+            systemd: false,
             user: None,
             env: HashMap::new(),
             cwd: None,
@@ -54,6 +56,11 @@ impl Container {
     /// Parent directory for per-container writable storage.
     pub fn storage_path(&self) -> &Path {
         &self.storage_path
+    }
+
+    /// Whether the runtime should use systemd for cgroup management.
+    pub fn systemd(&self) -> bool {
+        self.systemd
     }
 
     /// Optional UID and GID override for container commands.

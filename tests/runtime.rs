@@ -145,13 +145,18 @@ async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
                 .build()?,
         ])
         .build()?;
+    let profile_path = temp.path().join("seccomp.json");
+    tokio::fs::write(&profile_path, serde_json::to_vec(&profile)?).await?;
     let mut container = ContainerBuilder::new(base)
         .runtime_state(temp.path().join("state"))
         .storage_path(temp.path().join("storage"))
         .user(10, 20)
         .cwd("/tmp")
         .env("FOO", "bar")
-        .seccomp(|default| *default = profile.clone())
+        .override_seccomp(&profile_path)
+        .await?
+        .seccomp(&profile_path)
+        .await?
         .runtime(MockRuntime::new("unused"))
         .spawn()
         .await?;

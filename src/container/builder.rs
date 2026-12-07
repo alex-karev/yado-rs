@@ -5,8 +5,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{
-    Capability, Linux, LinuxCapabilities, LinuxNamespaceBuilder, LinuxNamespaceType,
-    LinuxResources, LinuxSeccomp, MountBuilder, PosixRlimit, Spec, User,
+    Capability, Linux, LinuxNamespaceBuilder, LinuxNamespaceType, LinuxResources, MountBuilder,
+    PosixRlimit, Spec, User,
 };
 use tokio::fs;
 use uuid::Uuid;
@@ -44,6 +44,8 @@ impl ContainerBuilder {
     /// Starts with the bundled native-architecture seccomp policy inspired by
     /// Podman. It replaces any profile in the base bundle. Calling
     /// [`Self::add_cap`] also updates capability-dependent seccomp rules.
+    /// Capabilities start from the library's Podman-style default set, replacing
+    /// the base bundle's sets. Inheritable and ambient sets start empty.
     /// Default resources impose no CPU, memory or PID cap.
     pub fn new(rootfs: PathBuf) -> Self {
         let cache = dirs::cache_dir()
@@ -52,6 +54,7 @@ impl ContainerBuilder {
         let mut container = Container::default();
         container.storage_path = cache.join("storage");
         container.runtime_state = cache.join("state");
+        crate::spec::apply_capabilities(&mut container.seccomp, &container.capabilities);
         Self {
             container,
             rootfs,
@@ -100,7 +103,7 @@ impl ContainerBuilder {
     /// override that setting. Inherited host restrictions cannot be removed.
     pub fn privileged(mut self) -> Self {
         self.container.privileged = true;
-        self.container.capabilities = Some(crate::spec::all_capabilities());
+        self.container.capabilities = crate::spec::all_capabilities();
         self.container.seccomp_enabled = false;
         self.container.no_new_privileges = false;
         self
@@ -129,36 +132,46 @@ impl ContainerBuilder {
         self
     }
 
-    /// Modify the bundled default OCI seccomp profile.
+    /// Overlay an OCI seccomp JSON file onto the current profile.
     ///
-    /// Replace it inside the closure with `*profile = custom_profile` if needed.
-    /// The resulting profile replaces any profile in the base bundle. Enforcement
-    /// requires runtime and kernel seccomp support. Re-enables filtering after
-    /// `privileged`, starting from the profile retained before that call.
-    pub fn seccomp(mut self, configure: impl FnOnce(&mut LinuxSeccomp)) -> Self {
+    /// Supplied fields overwrite existing values; omitted fields are preserved.
+    /// Syscall rules replace all current rules for the named syscalls, preserving
+    /// unrelated syscalls. An empty syscall list clears all rules. Other arrays
+    /// replace their current values; null clears an optional field.
+    ///
+    /// Re-enables filtering after `privileged`. Apply capability changes first
+    /// so this file can override their bundled seccomp rules. Docker/Podman
+    /// conditional profile fields are not accepted in user files.
+    pub async fn seccomp(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.container.seccomp =
+            crate::spec::load_seccomp(path.as_ref(), Some(&self.container.seccomp)).await?;
         self.container.seccomp_enabled = true;
-        configure(&mut self.container.seccomp);
-        self
+        Ok(self)
+    }
+
+    /// Replace the current seccomp profile with a complete OCI seccomp JSON file.
+    ///
+    /// No bundled defaults are merged. Re-enables filtering after `privileged`.
+    /// Docker/Podman conditional profile fields are not accepted in user files.
+    pub async fn override_seccomp(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.container.seccomp = crate::spec::load_seccomp(path.as_ref(), None).await?;
+        self.container.seccomp_enabled = true;
+        Ok(self)
     }
 
     /// Add a capability, for example `Capability::NetRaw`, and sync seccomp exceptions.
     ///
     /// Repeated additions are idempotent.
     ///
-    /// Adds to bounding, permitted and effective sets, starting from
-    /// `LinuxCapabilities::default()` on the first call. The resulting settings
-    /// replace the base process capabilities. Inheritable and ambient sets are
-    /// unchanged.
+    /// Adds to the current bounding, permitted and effective sets. Inheritable
+    /// and ambient sets are unchanged.
     ///
     /// Seccomp exceptions use the bounding set. Exact bundled capability rules
     /// are replaced; unrelated custom rules are preserved. Call `seccomp` after
     /// this method to override those decisions. Kernel and namespace restrictions
     /// still apply.
     pub fn add_cap(mut self, capability: Capability) -> Self {
-        let capabilities = self
-            .container
-            .capabilities
-            .get_or_insert_with(LinuxCapabilities::default);
+        let capabilities = &mut self.container.capabilities;
         let mut bounding = capabilities.bounding().clone().unwrap_or_default();
         bounding.insert(capability);
         capabilities.set_bounding(Some(bounding));
@@ -174,15 +187,11 @@ impl ContainerBuilder {
 
     /// Remove a capability from all OCI capability sets and sync seccomp exceptions.
     ///
-    /// The first capability change starts from `LinuxCapabilities::default()`,
-    /// not the base bundle's capabilities. Repeated removals are idempotent.
+    /// Starts from the current sets; repeated removals are idempotent.
     /// Dropping a capability does not re-enable seccomp after `privileged()`;
     /// call `seccomp()` explicitly to enable filtering again.
     pub fn drop_cap(mut self, capability: Capability) -> Self {
-        let capabilities = self
-            .container
-            .capabilities
-            .get_or_insert_with(LinuxCapabilities::default);
+        let capabilities = &mut self.container.capabilities;
         let mut bounding = capabilities.bounding().clone().unwrap_or_default();
         bounding.remove(&capability);
         capabilities.set_bounding(Some(bounding));
@@ -376,9 +385,7 @@ impl ContainerBuilder {
         if let Some(command) = self.command {
             process.set_args(Some(vec!["/bin/sh".into(), "-c".into(), command]));
         }
-        if let Some(capabilities) = &container.capabilities {
-            process.set_capabilities(Some(capabilities.clone()));
-        }
+        process.set_capabilities(Some(container.capabilities.clone()));
         if let Some(rlimits) = &container.rlimits {
             process.set_rlimits(Some(rlimits.clone()));
         }

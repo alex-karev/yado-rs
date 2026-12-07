@@ -25,7 +25,11 @@ async fn main() -> Result<()> {
     let mut temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
     println!("Preparing shared Alpine rootfs (not timed)...");
-    build_rootfs(ContainerSource::Image("docker.io/library/alpine:3.22".into()), &base).await?;
+    build_rootfs(
+        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+        &base,
+    )
+    .await?;
 
     // Keep failed storage rather than risk deleting through a surviving mount.
     temp.disable_cleanup(true);

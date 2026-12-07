@@ -8,9 +8,9 @@ mod devices;
 mod limits;
 mod seccomp;
 
-pub(crate) use capabilities::apply_capabilities;
+pub(crate) use capabilities::{all_capabilities, apply_capabilities, default_capabilities};
 pub(crate) use devices::host_devices;
 pub(crate) use limits::DEFAULT_LIMITS;
-pub(crate) use seccomp::{DEFAULT_SECCOMP, all_capabilities};
+pub(crate) use seccomp::{DEFAULT_SECCOMP, load_seccomp};
 
 pub use oci_spec::runtime::*;

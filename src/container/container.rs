@@ -23,7 +23,7 @@ pub struct Container {
     pub(crate) no_new_privileges: bool,
     pub(crate) seccomp: LinuxSeccomp,
     pub(crate) seccomp_enabled: bool,
-    pub(crate) capabilities: Option<LinuxCapabilities>,
+    pub(crate) capabilities: LinuxCapabilities,
     pub(crate) resources: LinuxResources,
     pub(crate) rlimits: Option<Vec<PosixRlimit>>,
     pub(crate) user: Option<(u32, u32)>,
@@ -42,9 +42,9 @@ impl Default for Container {
             systemd: false,
             privileged: false,
             no_new_privileges: true,
-            seccomp: crate::spec::DEFAULT_SECCOMP.to_oci(),
+            seccomp: crate::spec::DEFAULT_SECCOMP.clone(),
             seccomp_enabled: true,
-            capabilities: None,
+            capabilities: crate::spec::default_capabilities(),
             resources: crate::spec::DEFAULT_LIMITS.clone(),
             rlimits: None,
             user: None,
@@ -86,9 +86,9 @@ impl Container {
         self.no_new_privileges
     }
 
-    /// Explicit OCI capability settings supplied at startup, if any.
-    pub fn capabilities(&self) -> Option<&LinuxCapabilities> {
-        self.capabilities.as_ref()
+    /// OCI capability sets applied at startup, replacing the base bundle's sets.
+    pub fn capabilities(&self) -> &LinuxCapabilities {
+        &self.capabilities
     }
 
     /// Whether the configured seccomp profile will be applied at startup.

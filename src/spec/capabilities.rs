@@ -2,11 +2,94 @@
 // Capability-dependent rules derived from the same containers/common policy
 // attributed in seccomp.rs. No runtime parsing or Podman dependency.
 
-use super::seccomp::Rule;
 use oci_spec::runtime::{
     Capabilities, Capability, LinuxCapabilities, LinuxSeccomp, LinuxSeccompAction,
-    LinuxSeccompOperator,
+    LinuxSeccompArgBuilder, LinuxSeccompOperator, LinuxSyscall,
 };
+
+/// Podman-style defaults, independent of the supplied OCI bundle.
+pub(crate) const DEFAULT_CAPABILITIES: [Capability; 11] = [
+    Capability::Chown,
+    Capability::DacOverride,
+    Capability::Fowner,
+    Capability::Fsetid,
+    Capability::Kill,
+    Capability::NetBindService,
+    Capability::Setfcap,
+    Capability::Setgid,
+    Capability::Setpcap,
+    Capability::Setuid,
+    Capability::SysChroot,
+];
+
+pub(crate) fn default_capabilities() -> LinuxCapabilities {
+    let defaults: Capabilities = DEFAULT_CAPABILITIES.into_iter().collect();
+    let mut capabilities = LinuxCapabilities::default();
+    capabilities.set_bounding(Some(defaults.clone()));
+    capabilities.set_permitted(Some(defaults.clone()));
+    capabilities.set_effective(Some(defaults));
+    capabilities.set_inheritable(Some(Capabilities::new()));
+    capabilities.set_ambient(Some(Capabilities::new()));
+    capabilities
+}
+
+/// All capability sets for the privileged preset.
+pub(crate) fn all_capabilities() -> LinuxCapabilities {
+    use Capability::*;
+
+    let all: Capabilities = [
+        AuditControl,
+        AuditRead,
+        AuditWrite,
+        BlockSuspend,
+        Bpf,
+        CheckpointRestore,
+        Chown,
+        DacOverride,
+        DacReadSearch,
+        Fowner,
+        Fsetid,
+        IpcLock,
+        IpcOwner,
+        Kill,
+        Lease,
+        LinuxImmutable,
+        MacAdmin,
+        MacOverride,
+        Mknod,
+        NetAdmin,
+        NetBindService,
+        NetBroadcast,
+        NetRaw,
+        Perfmon,
+        Setgid,
+        Setfcap,
+        Setpcap,
+        Setuid,
+        SysAdmin,
+        SysBoot,
+        SysChroot,
+        SysModule,
+        SysNice,
+        SysPacct,
+        SysPtrace,
+        SysRawio,
+        SysResource,
+        SysTime,
+        SysTtyConfig,
+        Syslog,
+        WakeAlarm,
+    ]
+    .into_iter()
+    .collect();
+    let mut capabilities = LinuxCapabilities::default();
+    capabilities.set_bounding(Some(all.clone()));
+    capabilities.set_permitted(Some(all.clone()));
+    capabilities.set_effective(Some(all.clone()));
+    capabilities.set_inheritable(Some(all.clone()));
+    capabilities.set_ambient(Some(all));
+    capabilities
+}
 
 struct CapabilityRule {
     required: &'static [Capability],
@@ -298,7 +381,7 @@ const RULES: &[CapabilityRule] = &[
     },
     CapabilityRule {
         required: &[],
-        excluded: &[Capability::SysAdmin, Capability::Perfmon],
+        excluded: &[Capability::SysAdmin, Capability::Bpf],
         rule: Rule {
             names: &["perf_event_open"],
             action: LinuxSeccompAction::ScmpActErrno,
@@ -334,4 +417,37 @@ pub(crate) fn apply_capabilities(profile: &mut LinuxSeccomp, capabilities: &Linu
         }
     }
     profile.set_syscalls(Some(rules));
+}
+
+struct Rule {
+    names: &'static [&'static str],
+    action: LinuxSeccompAction,
+    errno: Option<u32>,
+    args: &'static [(usize, u64, u64, LinuxSeccompOperator)],
+}
+
+impl Rule {
+    fn to_oci(&self) -> LinuxSyscall {
+        let mut syscall = LinuxSyscall::default();
+        syscall.set_names(self.names.iter().map(|name| (*name).to_owned()).collect());
+        syscall.set_action(self.action);
+        syscall.set_errno_ret(self.errno);
+        if !self.args.is_empty() {
+            syscall.set_args(Some(
+                self.args
+                    .iter()
+                    .map(|&(index, value, value_two, op)| {
+                        LinuxSeccompArgBuilder::default()
+                            .index(index)
+                            .value(value)
+                            .value_two(value_two)
+                            .op(op)
+                            .build()
+                            .expect("Bundled seccomp argument is valid")
+                    })
+                    .collect(),
+            ));
+        }
+        syscall
+    }
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use yado_rs::{ContainerBuilder, ContainerSource, build_rootfs};
+use yado_rs::{ContainerBuilder, rootfs};
 
 mod common;
 use common::BenchRuntime;
@@ -25,8 +25,8 @@ async fn main() -> Result<()> {
     let mut temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
     println!("Preparing shared Alpine rootfs (not timed)...");
-    build_rootfs(
-        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+    rootfs::build(
+        rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
         &base,
     )
     .await?;

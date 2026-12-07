@@ -5,15 +5,15 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use rig::{AgentBuilder, providers::openai::OpenAI, tool::ToolContext};
 use serde_json::json;
-use yado_rs::{ContainerBuilder, ContainerSource, RigContainer, RigTool, build_rootfs, cleanup};
+use yado_rs::{ContainerBuilder, RigContainer, RigTool, cleanup, rootfs};
 
 #[tokio::test]
 #[ignore = "requires buildah, umoci, crun, overlay mount permissions, and network access"]
 async fn rig_tools_work_in_alpine_container() -> Result<()> {
     let mut temp = tempfile::tempdir()?;
     temp.disable_cleanup(true);
-    let rootfs = build_rootfs(
-        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+    let rootfs = rootfs::build(
+        rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
         temp.path().join("bundle"),
     )
     .await?;

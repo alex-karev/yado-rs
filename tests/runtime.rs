@@ -120,7 +120,7 @@ async fn external_runtime_can_manage_container() -> Result<()> {
 #[tokio::test]
 async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
     use oci_spec::runtime::{LinuxSeccompAction, LinuxSeccompBuilder, LinuxSyscallBuilder};
-    use yado_rs::spec::ContainerSeccomp;
+    use yado_rs::spec::Seccomp;
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -146,8 +146,8 @@ async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
         .user(10, 20)
         .cwd("/tmp")
         .env("FOO", "bar")
-        .override_seccomp(ContainerSeccomp::load(&profile_path).await?)?
-        .seccomp(ContainerSeccomp::from(&profile)?)?
+        .override_seccomp(Seccomp::load(&profile_path).await?)?
+        .seccomp(Seccomp::from(&profile)?)?
         .runtime(MockRuntime::new("unused"))
         .spawn()
         .await?;
@@ -168,7 +168,7 @@ async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
 #[tokio::test]
 async fn limits_are_applied_to_oci_config() -> Result<()> {
     use oci_spec::runtime::{LinuxResources, PosixRlimit};
-    use yado_rs::spec::{ContainerResources, ContainerRlimits};
+    use yado_rs::spec::{Resources, Rlimits};
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -193,8 +193,8 @@ async fn limits_are_applied_to_oci_config() -> Result<()> {
             .user(10, 20)
             .cwd("/tmp")
             .env("FOO", "bar")
-            .resources(ContainerResources::from(&resources)?)
-            .rlimits(ContainerRlimits::from(&rlimits)?)
+            .resources(Resources::from(&resources)?)
+            .rlimits(Rlimits::from(&rlimits)?)
             .runtime(MockRuntime::new("unused"))
             .spawn()
             .await?;

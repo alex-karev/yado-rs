@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::time::sleep;
 use yado_rs::{
-    ContainerBuilder, ContainerSource, build_rootfs, cleanup,
+    ContainerBuilder, rootfs, cleanup,
     runtime::{Crun, Runc, Runtime, Youki},
 };
 
@@ -33,8 +33,8 @@ async fn check(runtime: impl Runtime + 'static) -> Result<()> {
         .to_ascii_lowercase();
     let mut temp = tempfile::tempdir()?;
     temp.disable_cleanup(true);
-    let rootfs = build_rootfs(
-        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+    let rootfs = rootfs::build(
+        rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
         temp.path().join("bundle"),
     )
     .await?;

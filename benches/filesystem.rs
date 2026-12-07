@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use oci_spec::runtime::{LinuxIdMappingBuilder, Spec};
 use tokio::{fs, process::Command};
-use yado_rs::{ContainerBuilder, ContainerSource, build_rootfs};
+use yado_rs::{ContainerBuilder, rootfs};
 
 mod common;
 use common::BenchRuntime;
@@ -89,8 +89,8 @@ async fn main() -> Result<()> {
     let mut temp = tempfile::tempdir()?;
     println!("Preparing Python Alpine image and {FILES} lower-layer files (not timed)...");
     let base = temp.path().join("base");
-    build_rootfs(
-        ContainerSource::Image("docker.io/library/python:3.13-alpine".into()),
+    rootfs::build(
+        rootfs::Source::Image("docker.io/library/python:3.13-alpine".into()),
         &base,
     )
     .await?;

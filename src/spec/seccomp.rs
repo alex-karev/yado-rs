@@ -14,9 +14,9 @@ use serde_json::Value;
 /// An OCI seccomp profile or partial overlay, retaining omitted fields and nulls.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
-pub struct ContainerSeccomp(Value);
+pub struct Seccomp(Value);
 
-impl ContainerSeccomp {
+impl Seccomp {
     /// Parse a serializable value or a string containing OCI seccomp JSON.
     ///
     /// Uses the `oci-spec` crate's [`oci_spec::runtime::LinuxSeccomp`] schema.

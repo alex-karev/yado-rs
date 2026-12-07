@@ -13,26 +13,10 @@ use uuid::Uuid;
 
 use crate::{
     runtime::Runtime,
-    spec::{ContainerResources, ContainerRlimits, ContainerSeccomp},
+    spec::{Resources, Rlimits, Seccomp, Network},
 };
 
 use super::Container;
-
-/// Network namespace selection for a container.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum ContainerNetwork {
-    /// Share the caller's network namespace. This is the default.
-    #[default]
-    Host,
-    /// Create an isolated network namespace without configuring connectivity.
-    None,
-    /// Join an existing network namespace at an absolute host path.
-    ///
-    /// The caller owns the namespace and its networking configuration. The
-    /// runtime needs permission to join it. The path must be UTF-8 and contain
-    /// no NUL; validation occurs at spawn.
-    Namespace(PathBuf),
-}
 
 /// Builder for a container and its runtime configuration.
 pub struct ContainerBuilder {
@@ -44,7 +28,7 @@ pub struct ContainerBuilder {
     readonly_paths: Vec<PathBuf>,
     apparmor: Option<String>,
     selinux: Option<String>,
-    network: ContainerNetwork,
+    network: Network,
     runtime_state_override: bool,
     ignored_caps: Vec<String>,
     privileged: bool,
@@ -93,7 +77,7 @@ impl ContainerBuilder {
             readonly_paths: Vec::new(),
             apparmor: None,
             selinux: None,
-            network: ContainerNetwork::Host,
+            network: Network::Host,
             runtime_state_override: false,
             ignored_caps: Vec::new(),
             privileged: false,
@@ -178,7 +162,7 @@ impl ContainerBuilder {
     ///
     /// Re-enables filtering after `privileged`. Apply capability changes first
     /// so this profile can override their bundled seccomp rules.
-    pub fn seccomp(mut self, profile: ContainerSeccomp) -> Result<Self> {
+    pub fn seccomp(mut self, profile: Seccomp) -> Result<Self> {
         self.seccomp = profile.overlay(&self.seccomp)?;
         self.seccomp_enabled = true;
         Ok(self)
@@ -188,7 +172,7 @@ impl ContainerBuilder {
     ///
     /// No bundled defaults are merged. Partial profiles return an error.
     /// Re-enables filtering after `privileged`.
-    pub fn override_seccomp(mut self, profile: ContainerSeccomp) -> Result<Self> {
+    pub fn override_seccomp(mut self, profile: Seccomp) -> Result<Self> {
         self.seccomp = profile.into_inner()?;
         self.seccomp_enabled = true;
         Ok(self)
@@ -269,7 +253,7 @@ impl ContainerBuilder {
     /// Enforcement requires host controller support and cgroup delegation.
     /// Replaces base resource settings, except device rules are preserved when
     /// `devices` is unset. Set `devices` to an empty list to explicitly clear them.
-    pub fn resources(mut self, resources: ContainerResources) -> Self {
+    pub fn resources(mut self, resources: Resources) -> Self {
         self.resources = resources.into_inner();
         self
     }
@@ -278,7 +262,7 @@ impl ContainerBuilder {
     ///
     /// An empty list clears the base limits. These are per-process limits,
     /// not container-wide limits. When unset, the base limits are preserved.
-    pub fn rlimits(mut self, rlimits: ContainerRlimits) -> Self {
+    pub fn rlimits(mut self, rlimits: Rlimits) -> Self {
         self.rlimits = Some(rlimits.into_inner());
         self
     }
@@ -362,10 +346,15 @@ impl ContainerBuilder {
         self
     }
 
-    /// Select the container's network namespace. Defaults to [`ContainerNetwork::Host`].
-    pub fn network(mut self, network: ContainerNetwork) -> Self {
+    /// Select the container's network namespace. Defaults to [`Network::Host`].
+    pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
+    }
+
+    /// Create an isolated network namespace without configured connectivity.
+    pub fn disable_network(self) -> Self {
+        self.network(Network::None)
     }
 
     // Resolve only after the final runtime selection, preserving explicit paths.
@@ -392,7 +381,7 @@ impl ContainerBuilder {
             log::error!("Ignoring unknown capability: {cap:?}");
         }
         self.resolve_runtime_state()?;
-        if let ContainerNetwork::Namespace(path) = &self.network {
+        if let Network::Namespace(path) = &self.network {
             if !path.is_absolute()
                 || path.to_str().is_none()
                 || path.as_os_str().as_bytes().contains(&0)
@@ -598,14 +587,14 @@ impl ContainerBuilder {
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
         match &self.network {
-            ContainerNetwork::Host => {}
-            ContainerNetwork::None => namespaces.push(
+            Network::Host => {}
+            Network::None => namespaces.push(
                 LinuxNamespaceBuilder::default()
                     .typ(LinuxNamespaceType::Network)
                     .build()
                     .context("Failed to build OCI network namespace")?,
             ),
-            ContainerNetwork::Namespace(path) => namespaces.push(
+            Network::Namespace(path) => namespaces.push(
                 LinuxNamespaceBuilder::default()
                     .typ(LinuxNamespaceType::Network)
                     .path(path.clone())

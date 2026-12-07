@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use tokio::fs;
 use yado_rs::{
-    ContainerBuilder, ContainerSource, build_rootfs, cleanup,
+    ContainerBuilder, rootfs, cleanup,
     runtime::{Crun, Runc, Runtime, Youki},
 };
 
@@ -57,8 +57,8 @@ async fn runs_commands_in_alpine_container(
 
     // Preserve files on failure rather than letting TempDir delete a mounted rootfs.
     temp.disable_cleanup(true);
-    let rootfs = build_rootfs(
-        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+    let rootfs = rootfs::build(
+        rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
         temp.path().join("bundle"),
     )
     .await?;

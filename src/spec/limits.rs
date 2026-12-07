@@ -9,9 +9,9 @@ use serde_json::Value;
 /// Container-wide OCI cgroup resource settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ContainerResources(pub LinuxResources);
+pub struct Resources(pub LinuxResources);
 
-impl ContainerResources {
+impl Resources {
     /// Parse a serializable value or a string containing OCI resources JSON.
     ///
     /// Uses the `oci-spec` crate's [`oci_spec::runtime::LinuxResources`] schema.
@@ -44,9 +44,9 @@ impl ContainerResources {
 /// POSIX process limits, represented in JSON as an array of OCI rlimit objects.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ContainerRlimits(pub Vec<PosixRlimit>);
+pub struct Rlimits(pub Vec<PosixRlimit>);
 
-impl ContainerRlimits {
+impl Rlimits {
     /// Parse a serializable value or a string containing an OCI rlimits JSON array.
     ///
     /// Uses an array of the `oci-spec` crate's [`oci_spec::runtime::PosixRlimit`]

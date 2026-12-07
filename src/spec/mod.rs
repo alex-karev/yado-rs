@@ -7,12 +7,14 @@ mod capabilities;
 mod devices;
 mod limits;
 mod seccomp;
+mod network;
 
 pub(crate) use capabilities::{
     all_capabilities, apply_capabilities, default_capabilities, parse_capability,
 };
 pub(crate) use devices::host_devices;
 pub(crate) use limits::DEFAULT_LIMITS;
-pub use limits::{ContainerResources, ContainerRlimits};
-pub use seccomp::ContainerSeccomp;
+pub use limits::{Resources, Rlimits};
+pub use seccomp::Seccomp;
+pub use network::Network;
 pub(crate) use seccomp::DEFAULT_SECCOMP;

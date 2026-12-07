@@ -1,5 +1,5 @@
 use tokio::fs;
-use yado_rs::{ContainerSource, build_rootfs};
+use yado_rs::rootfs;
 
 // Build Alpine with curl and verify the unpacked bundle contents.
 #[tokio::test]
@@ -16,7 +16,7 @@ async fn builds_alpine_with_curl() -> anyhow::Result<()> {
     let output = temp.path().join("bundle");
 
     assert_eq!(
-        build_rootfs(ContainerSource::Build(dockerfile), &output).await?,
+        rootfs::build(rootfs::Source::Build(dockerfile), &output).await?,
         output
     );
 
@@ -40,8 +40,8 @@ async fn unpacks_alpine_image() -> anyhow::Result<()> {
     let output = temp.path().join("bundle");
 
     assert_eq!(
-        build_rootfs(
-            ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+        rootfs::build(
+            rootfs::Source::Image("docker.io/library/alpine:3.22".into()),
             &output,
         )
         .await?,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use tokio::fs;
-use yado_rs::{ContainerBuilder, ContainerSource, build_rootfs, cleanup};
+use yado_rs::{ContainerBuilder, rootfs, cleanup};
 
 #[tokio::test]
 #[ignore = "requires buildah, umoci, crun, overlay mount permissions, and network access"]
@@ -19,8 +19,8 @@ async fn sftp_filesystem_in_alpine_container() -> Result<()> {
         "FROM docker.io/library/alpine:3.22\nRUN apk add --no-cache openssh-sftp-server\n",
     )
     .await?;
-    let rootfs = build_rootfs(
-        ContainerSource::Build(dockerfile),
+    let rootfs = rootfs::build(
+        rootfs::Source::Build(dockerfile),
         temp.path().join("bundle"),
     )
     .await?;

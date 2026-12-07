@@ -9,7 +9,7 @@ use tokio::{fs, process::Command};
 
 /// Source used to prepare a rootless OCI bundle.
 #[derive(Debug, Clone)]
-pub enum ContainerSource {
+pub enum Source {
     /// Path to a Dockerfile; its parent is the build context.
     Build(PathBuf),
     /// Image name to pull or reuse from Buildah's local storage.
@@ -26,7 +26,7 @@ pub enum ContainerSource {
 /// Unpacking is skipped when `output/.image_id` matches the local image ID.
 /// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
 /// Requires a Tokio runtime with process I/O enabled.
-pub async fn build_rootfs(source: ContainerSource, output: impl AsRef<Path>) -> Result<PathBuf> {
+pub async fn build(source: Source, output: impl AsRef<Path>) -> Result<PathBuf> {
     let output = std::path::absolute(output.as_ref())?;
     if skip_check(&output).await {
         return Ok(output);
@@ -38,10 +38,10 @@ pub async fn build_rootfs(source: ContainerSource, output: impl AsRef<Path>) -> 
     let previous_id = check_id(&output).await?;
 
     match source {
-        ContainerSource::Build(dockerfile) => {
+        Source::Build(dockerfile) => {
             from_dockerfile(&dockerfile, &output, previous_id.as_deref()).await
         }
-        ContainerSource::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
+        Source::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
     }?;
     Ok(output)
 }

@@ -18,6 +18,22 @@ use crate::{
 
 use super::Container;
 
+/// Network namespace selection for a container.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ContainerNetwork {
+    /// Share the caller's network namespace. This is the default.
+    #[default]
+    Host,
+    /// Create an isolated network namespace without configuring connectivity.
+    None,
+    /// Join an existing network namespace at an absolute host path.
+    ///
+    /// The caller owns the namespace and its networking configuration. The
+    /// runtime needs permission to join it. The path must be UTF-8 and contain
+    /// no NUL; validation occurs at spawn.
+    Namespace(PathBuf),
+}
+
 /// Builder for a container and its runtime configuration.
 pub struct ContainerBuilder {
     container: Container,
@@ -28,7 +44,7 @@ pub struct ContainerBuilder {
     readonly_paths: Vec<PathBuf>,
     apparmor: Option<String>,
     selinux: Option<String>,
-    network: bool,
+    network: ContainerNetwork,
     runtime_state_override: bool,
     ignored_caps: Vec<String>,
     privileged: bool,
@@ -77,7 +93,7 @@ impl ContainerBuilder {
             readonly_paths: Vec::new(),
             apparmor: None,
             selinux: None,
-            network: true,
+            network: ContainerNetwork::Host,
             runtime_state_override: false,
             ignored_caps: Vec::new(),
             privileged: false,
@@ -346,9 +362,9 @@ impl ContainerBuilder {
         self
     }
 
-    /// Share the caller's network when enabled, or isolate networking when disabled.
-    pub fn network(mut self, enabled: bool) -> Self {
-        self.network = enabled;
+    /// Select the container's network namespace. Defaults to [`ContainerNetwork::Host`].
+    pub fn network(mut self, network: ContainerNetwork) -> Self {
+        self.network = network;
         self
     }
 
@@ -376,6 +392,14 @@ impl ContainerBuilder {
             log::error!("Ignoring unknown capability: {cap:?}");
         }
         self.resolve_runtime_state()?;
+        if let ContainerNetwork::Namespace(path) = &self.network {
+            if !path.is_absolute()
+                || path.to_str().is_none()
+                || path.as_os_str().as_bytes().contains(&0)
+            {
+                bail!("Invalid network namespace path: {}", path.display());
+            }
+        }
         for path in self.masked_paths.iter().chain(&self.readonly_paths) {
             if !path.is_absolute()
                 || path
@@ -529,7 +553,6 @@ impl ContainerBuilder {
             config.mounts_mut().get_or_insert_with(Vec::new).push(mount);
         }
 
-        // Share the caller's network when enabled; otherwise create an isolated namespace.
         let linux = config.linux_mut().get_or_insert_with(Linux::default);
 
         if !self.masked_paths.is_empty() {
@@ -574,13 +597,21 @@ impl ContainerBuilder {
         }
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
-        if !self.network {
-            namespaces.push(
+        match &self.network {
+            ContainerNetwork::Host => {}
+            ContainerNetwork::None => namespaces.push(
                 LinuxNamespaceBuilder::default()
                     .typ(LinuxNamespaceType::Network)
                     .build()
                     .context("Failed to build OCI network namespace")?,
-            );
+            ),
+            ContainerNetwork::Namespace(path) => namespaces.push(
+                LinuxNamespaceBuilder::default()
+                    .typ(LinuxNamespaceType::Network)
+                    .path(path.clone())
+                    .build()
+                    .context("Failed to build OCI network namespace")?,
+            ),
         }
 
         // Retain the same config written to the bundle before the backend sees it.

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use tokio::fs;
 
 use crate::runtime::{Crun, Runtime};
-use oci_spec::runtime::{LinuxCapabilities, LinuxResources, LinuxSeccomp, PosixRlimit};
+use oci_spec::runtime::Spec;
 
 /// Running container owned by the caller; destruction is scheduled when dropped.
 pub struct Container {
@@ -19,13 +19,7 @@ pub struct Container {
     pub(crate) runtime: Box<dyn Runtime>,
     pub(crate) runtime_state: PathBuf,
     pub(crate) systemd: bool,
-    pub(crate) privileged: bool,
-    pub(crate) no_new_privileges: bool,
-    pub(crate) seccomp: LinuxSeccomp,
-    pub(crate) seccomp_enabled: bool,
-    pub(crate) capabilities: LinuxCapabilities,
-    pub(crate) resources: LinuxResources,
-    pub(crate) rlimits: Option<Vec<PosixRlimit>>,
+    pub(crate) config: Spec,
     pub(crate) user: Option<(u32, u32)>,
     pub(crate) env: HashMap<String, String>,
     pub(crate) cwd: Option<PathBuf>,
@@ -40,13 +34,7 @@ impl Default for Container {
             runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
             systemd: false,
-            privileged: false,
-            no_new_privileges: true,
-            seccomp: crate::spec::DEFAULT_SECCOMP.clone(),
-            seccomp_enabled: true,
-            capabilities: crate::spec::default_capabilities(),
-            resources: crate::spec::DEFAULT_LIMITS.clone(),
-            rlimits: None,
+            config: Spec::default(),
             user: None,
             env: HashMap::new(),
             cwd: None,
@@ -76,39 +64,10 @@ impl Container {
         self.systemd
     }
 
-    /// Whether privileged OCI settings are requested.
-    pub fn privileged(&self) -> bool {
-        self.privileged
-    }
-
-    /// Whether exec is prevented from granting new privileges.
-    pub fn no_new_privileges(&self) -> bool {
-        self.no_new_privileges
-    }
-
-    /// OCI capability sets applied at startup, replacing the base bundle's sets.
-    pub fn capabilities(&self) -> &LinuxCapabilities {
-        &self.capabilities
-    }
-
-    /// Whether the configured seccomp profile will be applied at startup.
-    pub fn seccomp_enabled(&self) -> bool {
-        self.seccomp_enabled
-    }
-
-    /// Configured OCI seccomp profile, applied only when `seccomp_enabled()` is true.
-    pub fn seccomp(&self) -> &LinuxSeccomp {
-        &self.seccomp
-    }
-
-    /// OCI resource settings applied at startup, including preserved device rules.
-    pub fn resources(&self) -> &LinuxResources {
-        &self.resources
-    }
-
-    /// Explicit POSIX process limits supplied at startup, if any.
-    pub fn rlimits(&self) -> Option<&[PosixRlimit]> {
-        self.rlimits.as_deref()
+    /// Final OCI configuration submitted to the runtime at startup.
+    /// This is a snapshot, not a live query of runtime state.
+    pub fn config(&self) -> &Spec {
+        &self.config
     }
 
     /// Optional UID and GID override for container commands.

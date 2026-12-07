@@ -8,7 +8,57 @@ use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{Arch, LinuxSeccomp};
+use serde::Serialize;
 use serde_json::Value;
+
+/// An OCI seccomp profile or partial overlay, retaining omitted fields and nulls.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct ContainerSeccomp(Value);
+
+impl ContainerSeccomp {
+    /// Parse a serializable value or a string containing OCI seccomp JSON.
+    ///
+    /// Uses the `oci-spec` crate's [`oci_spec::runtime::LinuxSeccomp`] schema.
+    /// Accepts that type directly, a `serde_json::Value`, or any other
+    /// [`Serialize`] value with the same shape. Strings are parsed as JSON first.
+    /// Syscall rules and argument filters use [`oci_spec::runtime::LinuxSyscall`]
+    /// and [`oci_spec::runtime::LinuxSeccompArg`].
+    ///
+    /// Partial profiles are valid for overlays; replacement requires a complete
+    /// profile. Docker/Podman conditional fields such as `archMap`,
+    /// `includes.caps` and `excludes.caps` are not accepted in user profiles.
+    pub fn from(value: impl Serialize) -> Result<Self> {
+        let value = serde_json::to_value(value).context("Failed to serialize seccomp settings")?;
+        let value = match value {
+            Value::String(json) => {
+                serde_json::from_str(&json).context("Failed to parse seccomp JSON")?
+            }
+            value => value,
+        };
+        parse_seccomp(value.clone(), Some(&DEFAULT_SECCOMP))?;
+        Ok(Self(value))
+    }
+
+    /// Load an OCI profile or overlay using Tokio async file I/O.
+    pub async fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let json = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("Failed to read seccomp profile {}", path.display()))?;
+        Self::from(json)
+            .with_context(|| format!("Failed to parse seccomp profile {}", path.display()))
+    }
+
+    /// Convert a complete profile into the OCI type; partial overlays may fail.
+    pub fn into_inner(self) -> Result<LinuxSeccomp> {
+        parse_seccomp(self.0, None)
+    }
+
+    pub(crate) fn overlay(self, base: &LinuxSeccomp) -> Result<LinuxSeccomp> {
+        parse_seccomp(self.0, Some(base))
+    }
+}
 
 pub(crate) static DEFAULT_SECCOMP: LazyLock<LinuxSeccomp> = LazyLock::new(|| {
     let mut profile: Value = serde_json::from_str(include_str!("seccomp.json"))
@@ -75,13 +125,8 @@ pub(crate) static DEFAULT_SECCOMP: LazyLock<LinuxSeccomp> = LazyLock::new(|| {
     serde_json::from_value(profile).expect("Bundled OCI seccomp profile is valid")
 });
 
-/// Read an OCI profile, optionally overlaying the current profile.
-pub(crate) async fn load_seccomp(path: &Path, base: Option<&LinuxSeccomp>) -> Result<LinuxSeccomp> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("Failed to read seccomp profile {}", path.display()))?;
-    let mut patch: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Failed to parse seccomp profile {}", path.display()))?;
+/// Resolve an OCI profile or partial overlay against the current profile.
+fn parse_seccomp(mut patch: Value, base: Option<&LinuxSeccomp>) -> Result<LinuxSeccomp> {
     let fields = patch
         .as_object_mut()
         .context("Seccomp profile must be a JSON object")?;
@@ -147,12 +192,11 @@ pub(crate) async fn load_seccomp(path: &Path, base: Option<&LinuxSeccomp>) -> Re
         patch
     };
     // Explicit nulls clear optional fields, but cannot clear required OCI fields.
-    serde_json::from_value(profile)
-        .with_context(|| format!("Invalid OCI seccomp profile {}", path.display()))
+    serde_json::from_value(profile).context("Invalid OCI seccomp profile")
 }
 
 // Object fields merge recursively; null removes a field and arrays replace it.
-// load_seccomp handles syscall rule merging before this generic merge.
+// parse_seccomp handles syscall rule merging before this generic merge.
 fn merge_profile(base: &mut Value, patch: Value) {
     if let Value::Object(fields) = patch {
         if !base.is_object() {

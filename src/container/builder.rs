@@ -5,13 +5,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use oci_spec::runtime::{
-    Capability, Linux, LinuxNamespaceBuilder, LinuxNamespaceType, LinuxResources, MountBuilder,
-    PosixRlimit, Spec, User,
+    Linux, LinuxCapabilities, LinuxNamespaceBuilder, LinuxNamespaceType, LinuxResources,
+    LinuxSeccomp, MountBuilder, PosixRlimit, Spec, User,
 };
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::runtime::Runtime;
+use crate::{
+    runtime::Runtime,
+    spec::{ContainerResources, ContainerRlimits, ContainerSeccomp},
+};
 
 use super::Container;
 
@@ -27,6 +30,14 @@ pub struct ContainerBuilder {
     selinux: Option<String>,
     network: bool,
     runtime_state_override: bool,
+    ignored_caps: Vec<String>,
+    privileged: bool,
+    no_new_privileges: bool,
+    seccomp: LinuxSeccomp,
+    seccomp_enabled: bool,
+    capabilities: LinuxCapabilities,
+    resources: LinuxResources,
+    rlimits: Option<Vec<PosixRlimit>>,
 }
 
 /// Bind mount from a host source to a container target.
@@ -54,7 +65,9 @@ impl ContainerBuilder {
         let mut container = Container::default();
         container.storage_path = cache.join("storage");
         container.runtime_state = cache.join("state");
-        crate::spec::apply_capabilities(&mut container.seccomp, &container.capabilities);
+        let capabilities = crate::spec::default_capabilities();
+        let mut seccomp = crate::spec::DEFAULT_SECCOMP.clone();
+        crate::spec::apply_capabilities(&mut seccomp, &capabilities);
         Self {
             container,
             rootfs,
@@ -66,6 +79,14 @@ impl ContainerBuilder {
             selinux: None,
             network: true,
             runtime_state_override: false,
+            ignored_caps: Vec::new(),
+            privileged: false,
+            no_new_privileges: true,
+            seccomp,
+            seccomp_enabled: true,
+            capabilities,
+            resources: crate::spec::DEFAULT_LIMITS.clone(),
+            rlimits: None,
         }
     }
 
@@ -102,10 +123,10 @@ impl ContainerBuilder {
     /// Later `seccomp` calls re-enable filtering; later `no_new_privileges` calls
     /// override that setting. Inherited host restrictions cannot be removed.
     pub fn privileged(mut self) -> Self {
-        self.container.privileged = true;
-        self.container.capabilities = crate::spec::all_capabilities();
-        self.container.seccomp_enabled = false;
-        self.container.no_new_privileges = false;
+        self.privileged = true;
+        self.capabilities = crate::spec::all_capabilities();
+        self.seccomp_enabled = false;
+        self.no_new_privileges = false;
         self
     }
 
@@ -128,11 +149,11 @@ impl ContainerBuilder {
     /// Prevent exec from granting new privileges, such as through setuid binaries.
     /// Enabled by default. Disabling this cannot undo an inherited host restriction.
     pub fn no_new_privileges(mut self, enabled: bool) -> Self {
-        self.container.no_new_privileges = enabled;
+        self.no_new_privileges = enabled;
         self
     }
 
-    /// Overlay an OCI seccomp JSON file onto the current profile.
+    /// Overlay parsed OCI seccomp settings onto the current profile.
     ///
     /// Supplied fields overwrite existing values; omitted fields are preserved.
     /// Syscall rules replace all current rules for the named syscalls, preserving
@@ -140,28 +161,28 @@ impl ContainerBuilder {
     /// replace their current values; null clears an optional field.
     ///
     /// Re-enables filtering after `privileged`. Apply capability changes first
-    /// so this file can override their bundled seccomp rules. Docker/Podman
-    /// conditional profile fields are not accepted in user files.
-    pub async fn seccomp(mut self, path: impl AsRef<Path>) -> Result<Self> {
-        self.container.seccomp =
-            crate::spec::load_seccomp(path.as_ref(), Some(&self.container.seccomp)).await?;
-        self.container.seccomp_enabled = true;
+    /// so this profile can override their bundled seccomp rules.
+    pub fn seccomp(mut self, profile: ContainerSeccomp) -> Result<Self> {
+        self.seccomp = profile.overlay(&self.seccomp)?;
+        self.seccomp_enabled = true;
         Ok(self)
     }
 
-    /// Replace the current seccomp profile with a complete OCI seccomp JSON file.
+    /// Replace the current seccomp profile with a complete parsed OCI profile.
     ///
-    /// No bundled defaults are merged. Re-enables filtering after `privileged`.
-    /// Docker/Podman conditional profile fields are not accepted in user files.
-    pub async fn override_seccomp(mut self, path: impl AsRef<Path>) -> Result<Self> {
-        self.container.seccomp = crate::spec::load_seccomp(path.as_ref(), None).await?;
-        self.container.seccomp_enabled = true;
+    /// No bundled defaults are merged. Partial profiles return an error.
+    /// Re-enables filtering after `privileged`.
+    pub fn override_seccomp(mut self, profile: ContainerSeccomp) -> Result<Self> {
+        self.seccomp = profile.into_inner()?;
+        self.seccomp_enabled = true;
         Ok(self)
     }
 
-    /// Add a capability, for example `Capability::NetRaw`, and sync seccomp exceptions.
+    /// Add a capability, for example `"CAP_NET_RAW"`, and sync seccomp exceptions.
     ///
-    /// Repeated additions are idempotent.
+    /// Names ignore case, surrounding whitespace and an optional `CAP_` prefix.
+    /// Invalid names are ignored and logged as errors at spawn. Repeated additions
+    /// are idempotent.
     ///
     /// Adds to the current bounding, permitted and effective sets. Inheritable
     /// and ambient sets are unchanged.
@@ -170,8 +191,15 @@ impl ContainerBuilder {
     /// are replaced; unrelated custom rules are preserved. Call `seccomp` after
     /// this method to override those decisions. Kernel and namespace restrictions
     /// still apply.
-    pub fn add_cap(mut self, capability: Capability) -> Self {
-        let capabilities = &mut self.container.capabilities;
+    pub fn add_cap(mut self, name: impl AsRef<str>) -> Self {
+        let capability = match crate::spec::parse_capability(name.as_ref()) {
+            Ok(capability) => capability,
+            Err(_) => {
+                self.ignored_caps.push(name.as_ref().to_owned());
+                return self;
+            }
+        };
+        let capabilities = &mut self.capabilities;
         let mut bounding = capabilities.bounding().clone().unwrap_or_default();
         bounding.insert(capability);
         capabilities.set_bounding(Some(bounding));
@@ -181,17 +209,26 @@ impl ContainerBuilder {
         let mut effective = capabilities.effective().clone().unwrap_or_default();
         effective.insert(capability);
         capabilities.set_effective(Some(effective));
-        crate::spec::apply_capabilities(&mut self.container.seccomp, capabilities);
+        crate::spec::apply_capabilities(&mut self.seccomp, capabilities);
         self
     }
 
     /// Remove a capability from all OCI capability sets and sync seccomp exceptions.
     ///
-    /// Starts from the current sets; repeated removals are idempotent.
+    /// Names ignore case, surrounding whitespace and an optional `CAP_` prefix.
+    /// Invalid names are ignored and logged as errors at spawn. Starts from the
+    /// current sets; repeated removals are idempotent.
     /// Dropping a capability does not re-enable seccomp after `privileged()`;
     /// call `seccomp()` explicitly to enable filtering again.
-    pub fn drop_cap(mut self, capability: Capability) -> Self {
-        let capabilities = &mut self.container.capabilities;
+    pub fn drop_cap(mut self, name: impl AsRef<str>) -> Self {
+        let capability = match crate::spec::parse_capability(name.as_ref()) {
+            Ok(capability) => capability,
+            Err(_) => {
+                self.ignored_caps.push(name.as_ref().to_owned());
+                return self;
+            }
+        };
+        let capabilities = &mut self.capabilities;
         let mut bounding = capabilities.bounding().clone().unwrap_or_default();
         bounding.remove(&capability);
         capabilities.set_bounding(Some(bounding));
@@ -207,17 +244,17 @@ impl ContainerBuilder {
         let mut ambient = capabilities.ambient().clone().unwrap_or_default();
         ambient.remove(&capability);
         capabilities.set_ambient(Some(ambient));
-        crate::spec::apply_capabilities(&mut self.container.seccomp, capabilities);
+        crate::spec::apply_capabilities(&mut self.seccomp, capabilities);
         self
     }
 
-    /// Modify the default OCI resource settings, which impose no CPU, memory or PID cap.
+    /// Replace the default resource settings with parsed container resources.
     ///
     /// Enforcement requires host controller support and cgroup delegation.
     /// Replaces base resource settings, except device rules are preserved when
     /// `devices` is unset. Set `devices` to an empty list to explicitly clear them.
-    pub fn resources(mut self, configure: impl FnOnce(&mut LinuxResources)) -> Self {
-        configure(&mut self.container.resources);
+    pub fn resources(mut self, resources: ContainerResources) -> Self {
+        self.resources = resources.into_inner();
         self
     }
 
@@ -225,8 +262,8 @@ impl ContainerBuilder {
     ///
     /// An empty list clears the base limits. These are per-process limits,
     /// not container-wide limits. When unset, the base limits are preserved.
-    pub fn rlimits(mut self, rlimits: Vec<PosixRlimit>) -> Self {
-        self.container.rlimits = Some(rlimits);
+    pub fn rlimits(mut self, rlimits: ContainerRlimits) -> Self {
+        self.rlimits = Some(rlimits.into_inner());
         self
     }
 
@@ -335,6 +372,9 @@ impl ContainerBuilder {
 
     /// Read the supplied OCI bundle, configure its writable overlay, then start the container.
     pub async fn spawn(mut self) -> Result<Container> {
+        for cap in &self.ignored_caps {
+            log::error!("Ignoring unknown capability: {cap:?}");
+        }
         self.resolve_runtime_state()?;
         for path in self.masked_paths.iter().chain(&self.readonly_paths) {
             if !path.is_absolute()
@@ -385,11 +425,11 @@ impl ContainerBuilder {
         if let Some(command) = self.command {
             process.set_args(Some(vec!["/bin/sh".into(), "-c".into(), command]));
         }
-        process.set_capabilities(Some(container.capabilities.clone()));
-        if let Some(rlimits) = &container.rlimits {
+        process.set_capabilities(Some(self.capabilities.clone()));
+        if let Some(rlimits) = &self.rlimits {
             process.set_rlimits(Some(rlimits.clone()));
         }
-        if container.privileged {
+        if self.privileged {
             process.set_apparmor_profile(None);
             process.set_selinux_label(None);
         } else {
@@ -401,7 +441,7 @@ impl ContainerBuilder {
             }
         }
         process.set_terminal(Some(false));
-        process.set_no_new_privileges(Some(container.no_new_privileges));
+        process.set_no_new_privileges(Some(self.no_new_privileges));
         let (uid, gid) = container.user.unwrap_or((0, 0));
         let mut user = User::default();
         user.set_uid(uid);
@@ -508,16 +548,16 @@ impl ContainerBuilder {
                 }
             }
         }
-        if container.resources.devices().is_none() {
+        if self.resources.devices().is_none() {
             let devices = linux
                 .resources()
                 .as_ref()
                 .and_then(|resources| resources.devices().clone());
-            container.resources.set_devices(devices);
+            self.resources.set_devices(devices);
         }
-        linux.set_resources(Some(container.resources.clone()));
-        linux.set_seccomp(container.seccomp_enabled.then(|| container.seccomp.clone()));
-        if container.privileged {
+        linux.set_resources(Some(self.resources.clone()));
+        linux.set_seccomp(self.seccomp_enabled.then(|| self.seccomp.clone()));
+        if self.privileged {
             linux.set_mount_label(None);
             linux.set_masked_paths(None);
             linux.set_readonly_paths(None);
@@ -527,8 +567,8 @@ impl ContainerBuilder {
                 .access("rwm")
                 .build()
                 .context("Failed to configure privileged device access")?;
-            container.resources.set_devices(Some(vec![allow]));
-            linux.set_resources(Some(container.resources.clone()));
+            self.resources.set_devices(Some(vec![allow]));
+            linux.set_resources(Some(self.resources.clone()));
         }
         let namespaces = linux.namespaces_mut().get_or_insert_with(Vec::new);
         namespaces.retain(|namespace| namespace.typ() != LinuxNamespaceType::Network);
@@ -541,9 +581,10 @@ impl ContainerBuilder {
             );
         }
 
-        // Serialize and write the container's OCI config to its bundle.
-        let bytes =
-            serde_json::to_vec_pretty(&config).context("Failed to serialize container config")?;
+        // Retain the same config written to the bundle before the backend sees it.
+        container.config = config;
+        let bytes = serde_json::to_vec_pretty(&container.config)
+            .context("Failed to serialize container config")?;
         fs::write(directory.join("bundle/config.json"), bytes)
             .await
             .context("Failed to write container config")?;

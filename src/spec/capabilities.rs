@@ -2,10 +2,20 @@
 // Capability-dependent rules derived from the same containers/common policy
 // attributed in seccomp.rs. No runtime parsing or Podman dependency.
 
+use anyhow::Result;
 use oci_spec::runtime::{
     Capabilities, Capability, LinuxCapabilities, LinuxSeccomp, LinuxSeccompAction,
     LinuxSeccompArgBuilder, LinuxSeccompOperator, LinuxSyscall,
 };
+
+/// Parse a capability name, ignoring case, surrounding whitespace and `CAP_`.
+pub(crate) fn parse_capability(name: &str) -> Result<Capability> {
+    let normalized = name.trim().to_ascii_uppercase();
+    let normalized = normalized.strip_prefix("CAP_").unwrap_or(&normalized);
+    normalized
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Unknown capability: {name:?}"))
+}
 
 /// Podman-style defaults, independent of the supplied OCI bundle.
 pub(crate) const DEFAULT_CAPABILITIES: [Capability; 11] = [

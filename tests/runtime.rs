@@ -38,30 +38,11 @@ impl Runtime for MockRuntime {
         ensure!(container.cwd() == Some(Path::new("/tmp")));
         ensure!(container.env().get("FOO").map(String::as_str) == Some("bar"));
         let bytes = tokio::fs::read(bundle.join("config.json")).await?;
-        let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
         ensure!(
-            config
-                .linux()
-                .as_ref()
-                .and_then(|linux| linux.seccomp().as_ref())
-                == Some(container.seccomp())
+            serde_json::from_slice::<serde_json::Value>(&bytes)?
+                == serde_json::to_value(container.config())?,
+            "Container config does not match the generated bundle"
         );
-        ensure!(
-            config
-                .linux()
-                .as_ref()
-                .and_then(|linux| linux.resources().as_ref())
-                == Some(container.resources())
-        );
-        if let Some(rlimits) = container.rlimits() {
-            ensure!(
-                config
-                    .process()
-                    .as_ref()
-                    .and_then(|process| process.rlimits().as_deref())
-                    == Some(rlimits)
-            );
-        }
         if let Some(expected) = &self.expected_args {
             let config: oci_spec::runtime::Spec = serde_json::from_slice(&bytes)?;
             ensure!(
@@ -127,7 +108,8 @@ async fn external_runtime_can_manage_container() -> Result<()> {
 
 #[tokio::test]
 async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
-    use yado_rs::spec::{LinuxSeccompAction, LinuxSeccompBuilder, LinuxSyscallBuilder};
+    use oci_spec::runtime::{LinuxSeccompAction, LinuxSeccompBuilder, LinuxSyscallBuilder};
+    use yado_rs::spec::ContainerSeccomp;
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -153,21 +135,29 @@ async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
         .user(10, 20)
         .cwd("/tmp")
         .env("FOO", "bar")
-        .override_seccomp(&profile_path)
-        .await?
-        .seccomp(&profile_path)
-        .await?
+        .override_seccomp(ContainerSeccomp::load(&profile_path).await?)?
+        .seccomp(ContainerSeccomp::from(&profile)?)?
         .runtime(MockRuntime::new("unused"))
         .spawn()
         .await?;
-    assert_eq!(container.seccomp(), &profile);
+    assert_eq!(
+        container
+            .config()
+            .linux()
+            .as_ref()
+            .unwrap()
+            .seccomp()
+            .as_ref(),
+        Some(&profile)
+    );
     container.destroy().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn limits_are_applied_to_oci_config() -> Result<()> {
-    use yado_rs::spec::{LinuxResources, PosixRlimit};
+    use oci_spec::runtime::{LinuxResources, PosixRlimit};
+    use yado_rs::spec::{ContainerResources, ContainerRlimits};
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().join("base");
@@ -192,15 +182,33 @@ async fn limits_are_applied_to_oci_config() -> Result<()> {
             .user(10, 20)
             .cwd("/tmp")
             .env("FOO", "bar")
-            .resources(|defaults| *defaults = resources.clone())
-            .rlimits(rlimits.clone())
+            .resources(ContainerResources::from(&resources)?)
+            .rlimits(ContainerRlimits::from(&rlimits)?)
             .runtime(MockRuntime::new("unused"))
             .spawn()
             .await?;
         let mut expected = resources.clone();
         expected.set_devices(Some(vec![])); // Preserved from the base OCI config.
-        assert_eq!(container.resources(), &expected);
-        assert_eq!(container.rlimits(), Some(rlimits.as_slice()));
+        assert_eq!(
+            container
+                .config()
+                .linux()
+                .as_ref()
+                .unwrap()
+                .resources()
+                .as_ref(),
+            Some(&expected)
+        );
+        assert_eq!(
+            container
+                .config()
+                .process()
+                .as_ref()
+                .unwrap()
+                .rlimits()
+                .as_deref(),
+            Some(rlimits.as_slice())
+        );
         container.destroy().await?;
     }
     Ok(())

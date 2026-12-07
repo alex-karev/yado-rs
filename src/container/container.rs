@@ -159,6 +159,95 @@ impl Container {
         }
         Ok(output)
     }
+
+    /// Read a container file into memory using `/bin/sh` and `cat`.
+    ///
+    /// Relative paths use the configured exec working directory. The entire
+    /// file is captured in memory, and normal container permissions apply.
+    pub async fn read_file(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
+        let path = path.as_ref();
+        let output = self
+            .exec([
+                OsStr::new("/bin/sh"),
+                OsStr::new("-c"),
+                OsStr::new("cat < \"$1\""),
+                OsStr::new("yado-read"),
+                path.as_os_str(),
+            ])
+            .await
+            .with_context(|| format!("Failed to read container file: {}", path.display()))?;
+        if !output.status.success() {
+            bail!(
+                "Failed to read container file {} ({}): {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+
+    /// Create or truncate a container file and write bytes using `/bin/sh` and `cat`.
+    ///
+    /// Data is streamed through the runtime transport's stdin. The write is not
+    /// atomic and can leave a partial file on failure or cancellation. Relative
+    /// paths use the configured exec working directory.
+    pub async fn write_file(
+        &self,
+        path: impl AsRef<Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        use std::process::Stdio;
+        use tokio::{io::AsyncWriteExt, process::Command};
+
+        let path = path.as_ref();
+        let transport = self.transport()?;
+        let (program, args) = transport
+            .split_first()
+            .context("Runtime returned an empty transport")?;
+        let mut child = Command::new(program)
+            .args(args)
+            .arg("cat > \"$1\"")
+            .arg("yado-write")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("Failed to start container file write: {}", path.display()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("Container transport has no stdin")?;
+        // Drain stderr while writing so a full stderr pipe cannot deadlock stdin.
+        // Drop stdin even on error so the container command can exit.
+        let write = async {
+            let result = stdin.write_all(contents.as_ref()).await;
+            drop(stdin);
+            result
+        };
+        let (write_result, output_result) = tokio::join!(write, child.wait_with_output());
+        let output = output_result.context("Failed to wait for container file write")?;
+        if !output.status.success() {
+            if self.runtime.is_dead(&output) {
+                bail!(
+                    "Container {} is not running",
+                    self.id.as_deref().unwrap_or("<unknown>")
+                );
+            }
+            bail!(
+                "Failed to write container file {} ({}): {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        write_result
+            .with_context(|| format!("Failed to write container file: {}", path.display()))?;
+        Ok(())
+    }
+
     /// Stop the container and remove its storage, without waiting for background cleanup.
     ///
     /// Successful destruction makes subsequent calls and Drop no-ops.

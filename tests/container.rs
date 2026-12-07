@@ -143,6 +143,18 @@ async fn runs_commands_in_alpine_container(
             output.stdout == b"hello from alpine",
             "Unexpected command output"
         );
+        let bytes: Vec<u8> = (0..1_000_000).map(|i| i as u8).collect();
+        container.write_file("/tmp/yado ' file", &bytes).await?;
+        ensure!(container.read_file("/tmp/yado ' file").await? == bytes);
+        container.write_file("/tmp/yado ' file", b"").await?;
+        ensure!(container.read_file("/tmp/yado ' file").await?.is_empty());
+        ensure!(container.read_file("/tmp/yado-missing-file").await.is_err());
+        ensure!(
+            container
+                .write_file("/missing-dir/file", &bytes)
+                .await
+                .is_err()
+        );
         Ok(())
     }
     .await;

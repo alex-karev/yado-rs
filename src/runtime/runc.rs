@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 use crate::container::Container;
 
-use super::Runtime;
+use super::{Runtime, common::query_running};
 
 /// Runc OCI runtime, resolved through PATH unless a custom executable is configured.
 ///
@@ -60,6 +60,10 @@ impl Runtime for Runc {
             bail!("Container exec requires a command");
         }
         self.exec_once(container, &args).await
+    }
+
+    async fn is_running(&self, container: &Container) -> Result<bool> {
+        query_running(self.command(container), container, self.name()).await
     }
 
     fn is_dead(&self, output: &Output) -> bool {

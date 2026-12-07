@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
@@ -112,6 +112,27 @@ impl Container {
         }
         self.env.insert(key, value);
         Ok(())
+    }
+
+    /// Query whether the container is running. Returns false after destruction.
+    ///
+    /// This is a snapshot: the container can stop before a subsequent operation.
+    /// Runtime state query failures are returned as errors.
+    pub async fn is_running(&self) -> Result<bool> {
+        if self.id.is_none() {
+            return Ok(false);
+        }
+        self.runtime.is_running(self).await
+    }
+
+    /// Return the runtime's shell transport prefix for the current exec settings.
+    /// Append a shell command string as the final argument before starting it.
+    /// The prefix is a snapshot and does not check whether the container is running.
+    pub fn transport(&self) -> Result<Vec<OsString>> {
+        self.id
+            .as_deref()
+            .context("Container has not been spawned or has been destroyed")?;
+        self.runtime.transport(self)
     }
 
     /// Execute an argument vector with configured user, cwd and env, capturing output and exit status.

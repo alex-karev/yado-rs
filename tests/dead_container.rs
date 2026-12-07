@@ -70,6 +70,10 @@ async fn check(runtime: impl Runtime + 'static) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        anyhow::ensure!(
+            !container.is_running().await?,
+            "Stopped container should not be running"
+        );
         let error = container
             .exec(["/bin/echo", "hello"])
             .await

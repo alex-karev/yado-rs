@@ -72,6 +72,7 @@ async fn runs_commands_in_alpine_container(
         .await?;
 
     let result: Result<()> = async {
+        ensure!(container.is_running().await?, "Container should be running");
         if systemd {
             let state = tokio::process::Command::new(&runtime_name)
                 .arg("--root")

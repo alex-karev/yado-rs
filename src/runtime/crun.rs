@@ -10,7 +10,10 @@ use tokio::{process::Command, time::sleep};
 
 use crate::container::Container;
 
-use super::{Runtime, common::get_timeout};
+use super::{
+    Runtime,
+    common::{get_timeout, query_running},
+};
 
 /// Crun OCI runtime, resolved through PATH unless a custom executable is configured.
 #[derive(Default)]
@@ -93,6 +96,10 @@ impl Runtime for Crun {
                 );
             }
         }
+    }
+
+    async fn is_running(&self, container: &Container) -> Result<bool> {
+        query_running(self.command(container), container, self.name()).await
     }
 
     fn is_dead(&self, output: &Output) -> bool {

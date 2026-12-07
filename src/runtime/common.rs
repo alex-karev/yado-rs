@@ -1,6 +1,12 @@
-use std::{ffi::OsString, path::Path, process::Output, time::Duration};
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
+use tokio::process::Command;
 
 use crate::container::Container;
 
@@ -46,6 +52,15 @@ pub trait Runtime: Send + Sync {
     /// exit status should be returned in `Output`, not treated as a backend error.
     async fn exec(&self, container: &Container, args: Vec<OsString>) -> Result<Output>;
 
+    /// Query whether the container is currently running. This is a snapshot;
+    /// it may stop before a subsequent operation. The default is unsupported.
+    async fn is_running(&self, _container: &Container) -> Result<bool> {
+        bail!(
+            "Runtime {} does not support querying container state",
+            self.name()
+        )
+    }
+
     /// Identify a stopped-container diagnostic in an unsuccessful exec result.
     ///
     /// The default returns false. Backends should match a distinctive diagnostic,
@@ -68,6 +83,38 @@ pub trait Runtime: Send + Sync {
     /// user, cwd and environment overrides as [`Runtime::exec`]. This method only
     /// constructs the prefix; it does not start a process.
     fn transport(&self, container: &Container) -> Result<Vec<OsString>>;
+}
+
+// Query OCI state without treating runtime errors as a stopped container.
+pub(super) async fn query_running(
+    mut command: Command,
+    container: &Container,
+    runtime: &str,
+) -> Result<bool> {
+    let id = container
+        .id()
+        .context("Container has not been spawned or has been destroyed")?;
+    let output = command
+        .args(["state", "--", id])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("Failed to start {runtime} state"))?;
+    if !output.status.success() {
+        bail!(
+            "{runtime} state failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let state: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("Failed to parse {runtime} state"))?;
+    match state.get("status").and_then(|value| value.as_str()) {
+        Some("running") => Ok(true),
+        Some("created" | "stopped" | "paused") => Ok(false),
+        Some(status) => bail!("Unexpected {runtime} container status: {status}"),
+        None => bail!("Missing or invalid status in {runtime} state"),
+    }
 }
 
 // Read and validate the readiness timeout in seconds, defaulting to five seconds.

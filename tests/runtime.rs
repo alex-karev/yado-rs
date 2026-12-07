@@ -33,7 +33,18 @@ impl Runtime for MockRuntime {
     async fn spawn(&self, container: &Container, bundle: &Path) -> Result<()> {
         ensure!(container.id().is_some());
         ensure!(container.runtime_state().ends_with("state"));
-        ensure!(container.storage_path().ends_with("storage"));
+        ensure!(
+            container
+                .storage_path()
+                .file_name()
+                .is_some_and(|name| Some(name) == container.id().map(std::ffi::OsStr::new))
+        );
+        ensure!(
+            container
+                .storage_path()
+                .parent()
+                .is_some_and(|parent| parent.ends_with("storage"))
+        );
         ensure!(container.user() == Some((10, 20)));
         ensure!(container.cwd() == Some(Path::new("/tmp")));
         ensure!(container.env().get("FOO").map(String::as_str) == Some("bar"));

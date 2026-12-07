@@ -395,12 +395,14 @@ impl ContainerBuilder {
             bail!("Container already has an ID");
         }
 
-        // Generate and store the container ID.
+        // Resolve per-container storage before assigning an ID so failed path
+        // resolution cannot schedule cleanup against the storage parent.
         let id = Uuid::new_v4().to_string();
+        let directory = std::path::absolute(&container.storage_path)?.join(&id);
+        container.storage_path = directory.clone();
         container.id = Some(id.clone());
 
         // Create the overlay and bundle directories.
-        let directory = std::path::absolute(&container.storage_path)?.join(&id);
         for name in ["work", "merge", "upper", "bundle"] {
             fs::create_dir_all(directory.join(name))
                 .await

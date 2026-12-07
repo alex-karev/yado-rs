@@ -54,7 +54,8 @@ impl Container {
         &self.runtime_state
     }
 
-    /// Parent directory for per-container writable storage.
+    /// This container's writable storage directory. The path remains available
+    /// after destruction, although the directory has been removed.
     pub fn storage_path(&self) -> &Path {
         &self.storage_path
     }
@@ -75,14 +76,42 @@ impl Container {
         self.user
     }
 
+    /// Set the UID and GID used for subsequent exec calls.
+    pub fn set_user(&mut self, uid: u32, gid: u32) {
+        self.user = Some((uid, gid));
+    }
+
     /// Optional working directory override for container commands.
     pub fn cwd(&self) -> Option<&Path> {
         self.cwd.as_deref()
     }
 
+    /// Set the absolute working directory for subsequent exec calls.
+    pub fn set_cwd(&mut self, path: impl Into<PathBuf>) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = path.into();
+        if !path.is_absolute() || path.as_os_str().as_bytes().contains(&0) {
+            bail!("Invalid container working directory: {}", path.display());
+        }
+        self.cwd = Some(path);
+        Ok(())
+    }
+
     /// Environment overrides for container commands, excluding image defaults.
     pub fn env(&self) -> &HashMap<String, String> {
         &self.env
+    }
+
+    /// Add or replace an environment override for subsequent exec calls.
+    pub fn set_env(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
+        let key = key.into();
+        let value = value.into();
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+            bail!("Invalid container environment variable: {key:?}");
+        }
+        self.env.insert(key, value);
+        Ok(())
     }
 
     /// Execute an argument vector with configured user, cwd and env, capturing output and exit status.
@@ -95,16 +124,16 @@ impl Container {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let id = self
+            .id
+            .as_deref()
+            .context("Container has not been spawned or has been destroyed")?;
         let args = args
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
             .collect();
         let output = self.runtime.exec(self, args).await?;
         if !output.status.success() && self.runtime.is_dead(&output) {
-            let id = self
-                .id
-                .as_deref()
-                .context("Container has not been spawned")?;
             bail!("Container {id} is not running");
         }
         Ok(output)
@@ -119,7 +148,7 @@ impl Container {
 
         // Stop the container and tear down runtime mounts before deleting storage.
         self.runtime.destroy(self, id).await?;
-        let directory = self.storage_path.join(id);
+        let directory = &self.storage_path;
 
         // OverlayFS creates this internal directory with mode 000, preventing rootless removal.
         match fs::set_permissions(

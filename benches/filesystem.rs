@@ -233,7 +233,7 @@ async fn run_container(
 ) -> Result<BTreeMap<String, f64>> {
     let mut container = runtime
         .configure(
-            ContainerBuilder::new(ContainerSource::Rootfs(base))
+            ContainerBuilder::new(base)
                 .keep_alive()
                 .runtime_state(directory.join("state"))
                 .storage_path(directory.join("storage")),

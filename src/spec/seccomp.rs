@@ -738,7 +738,7 @@ pub(crate) fn all_capabilities() -> oci_spec::runtime::LinuxCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContainerBuilder, ContainerSource};
+    use crate::ContainerBuilder;
 
     #[test]
     fn default_policy_is_conservative() {
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn builder_edits_an_independent_default() {
-        let source = || ContainerSource::Rootfs("unused".into());
+        let source = || std::path::PathBuf::from("unused");
         let _builder = ContainerBuilder::new(source())
             .seccomp(|profile| {
                 assert_eq!(profile.default_errno_ret(), Some(38));

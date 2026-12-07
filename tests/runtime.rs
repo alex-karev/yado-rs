@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use yado_rs::{Container, ContainerBuilder, ContainerSource, runtime::Runtime};
+use yado_rs::{Container, ContainerBuilder, runtime::Runtime};
 
 struct MockRuntime {
     destroyed: Arc<AtomicUsize>,
@@ -106,7 +106,7 @@ async fn external_runtime_can_manage_container() -> Result<()> {
     )
     .await?;
     let destroyed = Arc::new(AtomicUsize::new(0));
-    let mut container = ContainerBuilder::new(ContainerSource::Rootfs(base))
+    let mut container = ContainerBuilder::new(base)
         .runtime_state(temp.path().join("state"))
         .storage_path(temp.path().join("storage"))
         .user(10, 20)
@@ -145,7 +145,7 @@ async fn seccomp_override_is_applied_to_oci_config() -> Result<()> {
                 .build()?,
         ])
         .build()?;
-    let mut container = ContainerBuilder::new(ContainerSource::Rootfs(base))
+    let mut container = ContainerBuilder::new(base)
         .runtime_state(temp.path().join("state"))
         .storage_path(temp.path().join("storage"))
         .user(10, 20)
@@ -181,7 +181,7 @@ async fn limits_are_applied_to_oci_config() -> Result<()> {
         "type": "RLIMIT_NOFILE", "soft": 512, "hard": 1024
     }))?;
     for rlimits in [vec![nofile], vec![]] {
-        let mut container = ContainerBuilder::new(ContainerSource::Rootfs(base.clone()))
+        let mut container = ContainerBuilder::new(base.clone())
             .runtime_state(temp.path().join("state"))
             .storage_path(temp.path().join("storage"))
             .user(10, 20)
@@ -216,7 +216,7 @@ async fn startup_command_preserves_image_or_uses_last_override() -> Result<()> {
         .into_iter()
         .enumerate()
     {
-        let builder = ContainerBuilder::new(ContainerSource::Rootfs(base.clone()))
+        let builder = ContainerBuilder::new(base.clone())
             .runtime_state(temp.path().join("state"))
             .storage_path(temp.path().join("storage"))
             .user(10, 20)

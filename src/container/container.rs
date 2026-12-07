@@ -16,7 +16,6 @@ use oci_spec::runtime::{LinuxCapabilities, LinuxResources, LinuxSeccomp, PosixRl
 pub struct Container {
     pub(crate) id: Option<String>,
     pub(crate) storage_path: PathBuf,
-    pub(crate) source_hash: Option<String>,
     pub(crate) runtime: Box<dyn Runtime>,
     pub(crate) runtime_state: PathBuf,
     pub(crate) systemd: bool,
@@ -38,7 +37,6 @@ impl Default for Container {
         Self {
             id: None,
             storage_path: PathBuf::new(),
-            source_hash: None,
             runtime: Box::new(Crun::default()),
             runtime_state: PathBuf::new(),
             systemd: false,

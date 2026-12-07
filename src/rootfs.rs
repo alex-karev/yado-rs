@@ -7,12 +7,16 @@ use anyhow::{Context, Result, bail};
 use log::debug;
 use tokio::{fs, process::Command};
 
-use crate::container::ContainerSource;
+/// Source used to prepare a rootless OCI bundle.
+#[derive(Debug, Clone)]
+pub enum ContainerSource {
+    /// Path to a Dockerfile; its parent is the build context.
+    Build(PathBuf),
+    /// Image name to pull or reuse from Buildah's local storage.
+    Image(String),
+}
 
-/// Build a rootfs from a Dockerfile or named image, or return an existing bundle path.
-///
-/// `Rootfs` returns its path unchanged without inspecting it or the output path.
-/// For other sources, returns the absolute output path.
+/// Build a rootfs from a Dockerfile or named image, returning the absolute output path.
 /// Do not prepare or replace the same output concurrently, or while containers use it.
 ///
 /// The Dockerfile's parent is the build context.
@@ -23,10 +27,6 @@ use crate::container::ContainerSource;
 /// Set `YADO_SKIP_ROOTFS_CHECK=1` to reuse complete output without building or pulling.
 /// Requires a Tokio runtime with process I/O enabled.
 pub async fn build_rootfs(source: ContainerSource, output: impl AsRef<Path>) -> Result<PathBuf> {
-    let source = match source {
-        ContainerSource::Rootfs(path) => return Ok(path),
-        source => source,
-    };
     let output = std::path::absolute(output.as_ref())?;
     if skip_check(&output).await {
         return Ok(output);
@@ -42,7 +42,6 @@ pub async fn build_rootfs(source: ContainerSource, output: impl AsRef<Path>) -> 
             from_dockerfile(&dockerfile, &output, previous_id.as_deref()).await
         }
         ContainerSource::Image(name) => from_image(&name, &output, previous_id.as_deref()).await,
-        ContainerSource::Rootfs(_) => unreachable!("existing rootfs returned above"),
     }?;
     Ok(output)
 }

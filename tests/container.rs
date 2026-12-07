@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use tokio::fs;
 use yado_rs::{
-    ContainerBuilder, ContainerSource, cleanup,
+    ContainerBuilder, ContainerSource, build_rootfs, cleanup,
     runtime::{Crun, Runc, Runtime, Youki},
 };
 
@@ -57,16 +57,19 @@ async fn runs_commands_in_alpine_container(
 
     // Preserve files on failure rather than letting TempDir delete a mounted rootfs.
     temp.disable_cleanup(true);
-    let container = ContainerBuilder::new(ContainerSource::Image(
-        "docker.io/library/alpine:3.22".into(),
-    ))
-    .runtime(runtime)
-    .keep_alive()
-    .systemd(systemd)
-    .runtime_state(&runtime_state)
-    .storage_path(&storage)
-    .spawn()
+    let rootfs = build_rootfs(
+        ContainerSource::Image("docker.io/library/alpine:3.22".into()),
+        temp.path().join("bundle"),
+    )
     .await?;
+    let container = ContainerBuilder::new(rootfs)
+        .runtime(runtime)
+        .keep_alive()
+        .systemd(systemd)
+        .runtime_state(&runtime_state)
+        .storage_path(&storage)
+        .spawn()
+        .await?;
 
     let result: Result<()> = async {
         if systemd {
@@ -149,8 +152,6 @@ async fn runs_commands_in_alpine_container(
 
     result?;
     let mut entries = fs::read_dir(&storage).await?;
-    let cache = entries.next_entry().await?.expect("Missing base cache");
-    assert_eq!(cache.file_name(), "base");
     assert!(entries.next_entry().await?.is_none());
     Ok(())
 }

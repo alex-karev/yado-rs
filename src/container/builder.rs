@@ -8,29 +8,17 @@ use oci_spec::runtime::{
     Capability, Linux, LinuxCapabilities, LinuxNamespaceBuilder, LinuxNamespaceType,
     LinuxResources, LinuxSeccomp, MountBuilder, PosixRlimit, Spec, User,
 };
-use sha2::{Digest, Sha256};
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::{rootfs::build_rootfs, runtime::Runtime};
+use crate::runtime::Runtime;
 
 use super::Container;
-
-/// Source used to prepare a container's base OCI bundle.
-#[derive(Debug, Clone)]
-pub enum ContainerSource {
-    /// Path to a Dockerfile; its parent is the build context.
-    Build(PathBuf),
-    /// Image name to pull or reuse from Buildah's local storage.
-    Image(String),
-    /// Existing OCI bundle containing config.json and rootfs/.
-    Rootfs(PathBuf),
-}
 
 /// Builder for a container and its runtime configuration.
 pub struct ContainerBuilder {
     container: Container,
-    source: ContainerSource,
+    rootfs: PathBuf,
     command: Option<String>,
     mounts: Vec<Mount>,
     masked_paths: Vec<PathBuf>,
@@ -49,40 +37,24 @@ struct Mount {
 }
 
 impl ContainerBuilder {
-    /// Configure a source, using the system cache directory for container storage and state.
+    /// Use an existing OCI bundle containing `config.json` and `rootfs/`.
+    /// Container storage and runtime state default to ``~/.cache/yado`
+    /// The caller owns the bundle and must keep it unchanged while containers use it.
     ///
     /// Starts with the bundled native-architecture seccomp policy inspired by
     /// Podman. It replaces any profile in the base bundle. Calling
     /// [`Self::add_cap`] also updates capability-dependent seccomp rules.
     /// Default resources impose no CPU, memory or PID cap.
-    ///
-    /// # Panics
-    /// Panics if `dirs::cache_dir()` cannot resolve the system cache directory.
-    pub fn new(source: ContainerSource) -> Self {
+    pub fn new(rootfs: PathBuf) -> Self {
         let cache = dirs::cache_dir()
             .expect("Failed to resolve system cache directory")
             .join("yado");
         let mut container = Container::default();
         container.storage_path = cache.join("storage");
         container.runtime_state = cache.join("state");
-        container.source_hash = match &source {
-            ContainerSource::Build(path) => {
-                let mut hash = Sha256::new();
-                hash.update(b"build\0");
-                hash.update(path.as_os_str().as_bytes());
-                Some(format!("{:x}", hash.finalize()))
-            }
-            ContainerSource::Image(name) => {
-                let mut hash = Sha256::new();
-                hash.update(b"image\0");
-                hash.update(name.as_bytes());
-                Some(format!("{:x}", hash.finalize()))
-            }
-            ContainerSource::Rootfs(_) => None,
-        };
         Self {
             container,
-            source,
+            rootfs,
             command: None,
             mounts: Vec::new(),
             masked_paths: Vec::new(),
@@ -352,7 +324,7 @@ impl ContainerBuilder {
         Ok(())
     }
 
-    /// Prepare the rootfs and OCI config, then create and start the container.
+    /// Read the supplied OCI bundle, configure its writable overlay, then start the container.
     pub async fn spawn(mut self) -> Result<Container> {
         self.resolve_runtime_state()?;
         for path in self.masked_paths.iter().chain(&self.readonly_paths) {
@@ -386,16 +358,7 @@ impl ContainerBuilder {
                 .with_context(|| format!("Failed to create container {name} directory"))?;
         }
 
-        // Keep generated bundles outside per-container storage so cleanup preserves them.
-        let rootfs = if let Some(hash) = &container.source_hash {
-            let base = container.storage_path.join("base").join(hash);
-            fs::create_dir_all(&base)
-                .await
-                .context("Failed to create cached rootfs directory")?;
-            build_rootfs(self.source, base).await?
-        } else {
-            build_rootfs(self.source, &directory).await?
-        };
+        let rootfs = self.rootfs;
 
         // Read and parse the base OCI config.
         let bytes = fs::read(rootfs.join("config.json"))

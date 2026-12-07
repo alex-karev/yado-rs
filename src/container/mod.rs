@@ -1,5 +1,5 @@
 mod builder;
 mod container;
 
-pub use builder::{ContainerBuilder, ContainerSource};
+pub use builder::ContainerBuilder;
 pub use container::Container;

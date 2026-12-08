@@ -34,5 +34,9 @@ harness = false
 name = "filesystem"
 harness = false
 
+[[bench]]
+name = "yado-vs-podman"
+harness = false
+
 [profile.dev]
 debug = 0
